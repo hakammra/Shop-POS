@@ -1,4 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCatalogSearch } from './lib/useCatalogSearch';
+import SearchStatus from './components/SearchStatus';
+import SavingOverlay from './components/SavingOverlay';
+import CustomerPicker from './components/CustomerPicker';
 import { supabase } from './lib/supabaseClient';
 import { createPartyTransactionHistoryPdf } from './lib/partyTransactionHistoryPdf';
 import { BALANCE_APPLIED_KEY, UNPAID_BALANCE_KEY, buildPaymentAllocationRows, signedPaymentAmount } from './lib/reportPaymentAllocation';
@@ -404,6 +408,7 @@ function productOriginClass(product = {}) {
 
 function ProductOriginBadges({ product, compact = false }) {
   return <>
+    {product?._search_match === 'similar' && <em className="search-similar-badge">Similar match</em>}
     {product?.is_wholesale_linked === true && <em className={`product-origin-badge wholesale ${compact ? 'compact' : ''}`}>Wholesale</em>}
     {product?.inventory_ownership === 'consignment' && <em className={`product-origin-badge consignment ${compact ? 'compact' : ''}`}>Consignment</em>}
   </>;
@@ -1505,7 +1510,6 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   const [bills, setBills] = useState(initialBills);
   const [activeBillId, setActiveBillId] = useState(savedBills?.activeBillId || initialBills[0]?.id);
   const [search, setSearch] = useState('');
-  const [products, setProducts] = useState([]);
   const [assemblies, setAssemblies] = useState([]);
   const [assemblyPreview, setAssemblyPreview] = useState(null);
   const [selectedPosProduct, setSelectedPosProduct] = useState(null);
@@ -1517,6 +1521,13 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   const [savedInvoiceReceipt, setSavedInvoiceReceipt] = useState(null);
   const [categories, setCategories] = useState([]);
   const [posCategoryId, setPosCategoryId] = useState(savedBills?.posCategoryId || 'root');
+  const { rows: products, loading: productsLoading, error: productSearchError, reload: loadProducts } = useCatalogSearch({
+    query: search,
+    enabled: posCategoryId !== 'assemblies' && (Boolean(search.trim()) || posCategoryId !== 'root'),
+    scope: posCategoryId === 'wholesale-catalog' ? 'wholesale' : posCategoryId === 'consignment-catalog' ? 'consignment' : 'all',
+    categoryIds: !search.trim() && !['root', 'assemblies', 'wholesale-catalog', 'consignment-catalog', 'uncategorized'].includes(posCategoryId) ? [posCategoryId] : null,
+    uncategorized: !search.trim() && posCategoryId === 'uncategorized', limit: 1000
+  });
   const [customers, setCustomers] = useState([]);
   const [paymentMethods, setPaymentMethods] = useState([]);
   const [message, setMessage] = useState('');
@@ -1542,8 +1553,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   const paymentLinesRef = useRef(null);
   const returnLookupRequestRef = useRef(0);
   const priceHistoryRequestRef = useRef(0);
-  const productSearchRequestRef = useRef(0);
-  const productSearchCacheRef = useRef(new Map());
+
   const [posLeftPercent, setPosLeftPercent] = useState(() => Number(window.localStorage.getItem('computer_shop_pos_split_left_percent') || 52));
   const [isResizingPos, setIsResizingPos] = useState(false);
   const [mobilePosPanel, setMobilePosPanel] = useState('products');
@@ -1640,13 +1650,11 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
 
   useRealtimeRefresh(['products', 'stock_balances', 'stock_movements', 'categories', 'product_assemblies', 'product_assembly_items'], () => {
     loadCategories();
-    productSearchCacheRef.current.clear();
     loadProducts({ force: true });
     loadPosAssemblies();
     loadConsignmentProductCount();
   });
   useRealtimeRefresh(['retail_wholesale_product_links'], () => {
-    productSearchCacheRef.current.clear();
     loadWholesaleProductCount();
     loadProducts({ force: true });
   });
@@ -1657,6 +1665,10 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   });
   useRealtimeRefresh(['payment_methods'], loadPaymentMethods);
   useRealtimeRefresh(['company_settings'], () => fetchCompanySettings().then(setCompanySettings).catch(() => {}));
+
+  useEffect(() => {
+    if (activeBill.customerId && !customers.some((row) => row.id === activeBill.customerId)) loadCustomers();
+  }, [activeBill.customerId]);
 
   useEffect(() => {
     const rawQuote = window.localStorage.getItem(QUOTE_TO_POS_KEY);
@@ -1745,13 +1757,6 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   }, []);
 
   useEffect(() => {
-    const requestId = productSearchRequestRef.current + 1;
-    productSearchRequestRef.current = requestId;
-    const timeout = setTimeout(() => loadProducts({ requestId }), 90);
-    return () => clearTimeout(timeout);
-  }, [search, posCategoryId, categories.length]);
-
-  useEffect(() => {
     if (!showReturnLookup) return undefined;
     const timeout = setTimeout(() => loadReturnInvoiceOptions(), 180);
     return () => clearTimeout(timeout);
@@ -1802,84 +1807,29 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
     else setCategories(data || []);
   }
 
-  function cachePosProductRows(key, rows) {
-    const cache = productSearchCacheRef.current;
-    cache.delete(key);
-    cache.set(key, { rows, createdAt: Date.now() });
-    while (cache.size > 8) cache.delete(cache.keys().next().value);
-  }
-
-  async function loadProducts({ requestId: suppliedRequestId, force = false } = {}) {
-    const requestId = suppliedRequestId ?? (productSearchRequestRef.current + 1);
-    if (suppliedRequestId == null) productSearchRequestRef.current = requestId;
-    const isCurrentRequest = () => requestId === productSearchRequestRef.current;
-    const clean = search.trim().replace(/,/g, ' ');
-    if (posCategoryId === 'assemblies') {
-      if (isCurrentRequest()) setProducts([]);
-      return;
-    }
-    if (!clean && posCategoryId === 'root') {
-      if (isCurrentRequest()) setProducts([]);
-      return;
-    }
-
-    const seed = clean ? productSearchSeed(clean) : '';
-    const cacheKey = clean
-      ? `search:${normalizeProductSearch(seed)}`
-      : `category:${posCategoryId}`;
-    const cached = productSearchCacheRef.current.get(cacheKey);
-    if (!force && cached && Date.now() - cached.createdAt < 120000) {
-      productSearchCacheRef.current.delete(cacheKey);
-      productSearchCacheRef.current.set(cacheKey, cached);
-      if (isCurrentRequest()) setProducts(rankProductSearchResults(cached.rows, clean));
-      return;
-    }
-
-    const buildProductQuery = (source) => {
-      let query = supabase
-      .from(source)
-      .select('*')
-      .eq('is_active', true)
-      .order('item_code', { ascending: true })
-      .limit(1200);
-
-      if (clean) {
-        query = query.or(`item_code.ilike.%${seed}%,name.ilike.%${seed}%,barcode.ilike.%${seed}%,brand_name.ilike.%${seed}%,category_name.ilike.%${seed}%`);
-      }
-      if (posCategoryId === 'wholesale-catalog') {
-        query = query.eq('is_wholesale_linked', true).eq('wholesale_link_enabled', true);
-      } else if (posCategoryId === 'consignment-catalog') {
-        query = query.eq('inventory_ownership', 'consignment');
-      } else if (!clean && posCategoryId === 'uncategorized') {
-        query = query.is('category_id', null);
-      } else if (!clean) {
-        query = query.eq('category_id', posCategoryId);
-      }
-      return query;
-    };
-
-    let { data, error } = await buildProductQuery('pos_product_catalog_v76');
-    if (error && /pos_product_catalog_v76|schema cache|does not exist/i.test(error.message || '')) {
-      ({ data, error } = await buildProductQuery('product_stock_view'));
-    }
-    if (error) {
-      if (isCurrentRequest()) setMessage(error.message);
-      return;
-    }
-    const rows = data || [];
-    cachePosProductRows(cacheKey, rows);
-    if (isCurrentRequest()) setProducts(rankProductSearchResults(rows, clean));
-  }
-
   async function loadPosAssemblies() {
     const { data, error } = await supabase.from('product_assembly_pos_view').select('*').eq('is_active', true).order('assembly_code');
     if (error) setMessage(error.message); else setAssemblies(data || []);
   }
 
   async function loadCustomers() {
-    const { data, error } = await supabase.from('customers').select('id, name, phone, address, store_credit_balance, due_balance').order('name').limit(500);
-    if (error) setMessage(error.message);
-    else setCustomers(data || []);
+    const fields = 'id, name, phone, address, party_code, store_credit_balance, due_balance';
+    const { data, error } = await supabase.from('customers').select(fields).order('name').limit(500);
+    if (error) { setMessage(error.message); return; }
+    const loadedIds = new Set((data || []).map((row) => row.id));
+    const additionalIds = [...new Set([...customers.map((row) => row.id), ...bills.map((bill) => bill.customerId)])]
+      .filter((id) => id && !loadedIds.has(id));
+    let additional = [];
+    if (additionalIds.length) {
+      const result = await supabase.from('customers').select(fields).in('id', additionalIds);
+      if (result.error) setMessage(result.error.message);
+      else additional = result.data || [];
+    }
+    setCustomers((current) => {
+      const merged = new Map(current.map((row) => [row.id, row]));
+      [...(data || []), ...additional].forEach((row) => merged.set(row.id, row));
+      return [...merged.values()].sort((left, right) => left.name.localeCompare(right.name));
+    });
   }
 
   async function loadPaymentMethods() {
@@ -1925,7 +1875,6 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
     } else {
       wholesaleRefreshAtRef.current = Date.now();
       window.localStorage.setItem('shop_pos_wholesale_catalog_refreshed_at', String(wholesaleRefreshAtRef.current));
-      productSearchCacheRef.current.clear();
       await loadCategories();
       await loadWholesaleProductCount();
       await loadProducts({ force: true });
@@ -2017,7 +1966,6 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
           : `${operationLabel} completed as Retail invoice ${data.invoice?.document_no || ''}.`);
       }
       await loadPendingWholesaleTransfers(false);
-      productSearchCacheRef.current.clear();
       await loadCustomers();
       await loadProducts({ force: true });
     } catch (retryError) {
@@ -2052,7 +2000,6 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       } else {
         renewBillAfterWholesaleCancellation(transfer.id);
         setMessage(`Pending Wholesale transfer ${transfer.retail_sale_reference} removed. If its POS bill was open, it is ready to save as a new sale.`);
-        productSearchCacheRef.current.clear();
         await loadProducts({ force: true });
       }
       await loadPendingWholesaleTransfers(false);
@@ -2618,8 +2565,9 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
     setMessage('Current unsaved bill was voided.');
   }
 
-  function setCustomer(customerId) {
-    const customer = customers.find((row) => row.id === customerId);
+  function setCustomer(customerId, selected = null) {
+    const customer = selected || customers.find((row) => row.id === customerId);
+    if (selected) setCustomers((current) => [...current.filter((row) => row.id !== selected.id), selected]);
     const safePaymentLines = customerId ? paymentLines : paymentLines.filter((line) => line.isPaidMethod !== false);
     updateActiveBill({ customerId, customerName: customer?.name || '', paymentLines: safePaymentLines });
     if (!customerId && safePaymentLines.length !== paymentLines.length) {
@@ -2704,7 +2652,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   function addPaymentLine(method, amountOverride = null) {
     if (method?.is_paid_method === false && !selectedCustomer) {
       setMessage('Select a customer before using Credit or keeping any balance.');
-      setShowCustomerPanel(true);
+      document.querySelector('.pos-customer-search-trigger')?.click();
       return;
     }
     const target = currentBillTarget();
@@ -2846,6 +2794,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   }
 
   async function saveInvoice(paymentLinesOverride = null, options = {}) {
+    if (saving) return;
     const linesForSave = paymentLinesOverride || paymentLines;
     const isUnconfirmed = options.saveAsDraft === true || activeBill.unconfirmedMode === true;
     const isConfirmingUnconfirmed = !isUnconfirmed && activeBill.sourceDocumentType === 'unconfirmed_sale' && activeBill.sourceDocumentId;
@@ -2893,10 +2842,11 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       || (total < 0 && !fullySettledWalkInRefund);
     if (!isUnconfirmed && requiresCustomer && !activeBill.customerId) {
       setMessage('Select a customer first when a refund or sale leaves credit, overpayment, or any outstanding balance. A fully paid walk-in refund can be saved without a profile.');
-      setShowCustomerPanel(true);
+      document.querySelector('.pos-customer-search-trigger')?.click();
       return;
     }
     setSaving(true);
+    try {
     let postingItems = activeBill.items;
     if (!isUnconfirmed) {
       const productIds = productIdsNeedingCostRefresh(activeBill.items);
@@ -3102,13 +3052,16 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       if (!flowRes.error && flowRes.data) savedFlows = flowRes.data;
     }
     setSavedInvoiceReceipt({ document: savedDocument, items: savedItems, flows: savedFlows });
-    setSaving(false);
     setMessage(`${isUnconfirmed ? 'Shared draft saved' : isConfirmingUnconfirmed ? 'Sale confirmed and posted' : isEditingInvoice ? 'Invoice corrected and all effects reapplied' : 'Invoice saved'}: ${data?.document_no || activeBill.documentNo}${activeBill.sourceQuoteNo ? ` from quotation ${activeBill.sourceQuoteNo}` : activeBill.sourceReservationNo ? ` from reservation ${activeBill.sourceReservationNo}` : ''}.`);
     await loadCustomers();
     await loadPosAssemblies();
-    productSearchCacheRef.current.clear();
     await loadProducts({ force: true });
     closeBill(true);
+    } catch (saveError) {
+      setMessage(readableError(saveError, 'The document could not be saved. Review its status before retrying.'));
+    } finally {
+      setSaving(false);
+    }
   }
 
   const customerBalanceText = selectedCustomer
@@ -3146,6 +3099,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
 
   return (
     <section className="page-section pos-page pos-page-v16">
+      <SavingOverlay active={saving} />
       {message && <div className={message.toLowerCase().includes('saved') ? 'notice success' : message.toLowerCase().includes('available stock') || message.toLowerCase().includes('maximum available') || message.toLowerCase().includes('quantity limited') ? 'notice stock-limit-notice' : 'error-box'}>{message}</div>}
 
       <div className="pos-command-bar">
@@ -3191,12 +3145,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
         {activeBill.editInvoiceId && <label>Document date<input type="date" max={todayInputDate()} value={activeBill.editInvoiceDocumentDate || todayInputDate()} onChange={(event) => updateActiveBill({ editInvoiceDocumentDate: event.target.value })} /></label>}
         <div className="pos-customer-picker">
           <label>Customer
-            <select value={activeBill.customerId || ''} onChange={(e) => setCustomer(e.target.value)}>
-              <option value="">Walk-in customer</option>
-              {customers.map((customer) => (
-                <option key={customer.id} value={customer.id}>{customer.name}{customer.phone ? ` - ${customer.phone}` : ''}</option>
-              ))}
-            </select>
+            <CustomerPicker key={activeBill.id} value={activeBill.customerId} customers={customers} onSelect={setCustomer} />
           </label>
           <div className="pos-customer-shortcuts">
             <button
@@ -3357,6 +3306,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
 
           {visiblePosAssemblies.length > 0 && <div className="pos-assembly-tiles">{visiblePosAssemblies.map((assembly) => <button key={assembly.id} className={`pos-assembly-tile ${numberValue(assembly.buildable_qty) <= 0 ? 'no-stock-tile' : ''}`} onClick={() => setAssemblyPreview(assembly)}><span>{'\uD83D\uDDA5\uFE0F'}</span><strong>{assembly.assembly_code}</strong><b>{assembly.name}</b><small>{money(assembly.selling_price)} · Buildable {numberValue(assembly.buildable_qty)}</small>{numberValue(assembly.buildable_qty) <= 0 && <em>Missing stock</em>}</button>)}</div>}
 
+          <SearchStatus loading={productsLoading} error={productSearchError} rows={products} />
           <div className="search-results tile-results pos-product-tiles">
             {products.map((product) => {
               const availableQty = Number(product.available_qty || 0);
@@ -3370,6 +3320,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
                   title={`${product.name} · ${money(product.selling_price)} · ${trackInventory ? (availableQty > 0 ? `Available ${availableQty}` : 'No stock') : 'Non-stock item'}`}
                 >
                   <span className="pos-product-name">{product.name}</span>
+                  {product._search_match === 'similar' && <em className="search-similar-badge">Similar match</em>}
                   <strong className="pos-product-price">{money(product.selling_price)}</strong>
                   {product.is_wholesale_linked && <em className="wholesale-product-badge">Wholesale JIT · authoritative cost at sale</em>}
                   {product.inventory_ownership === 'consignment' && <em className="product-origin-badge consignment">Consignment stock</em>}
@@ -3379,8 +3330,8 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
                 </button>
               );
             })}
-            {products.length === 0 && visiblePosAssemblies.length === 0 && search.trim() && <div className="muted-box">No matching products or assemblies.</div>}
-            {products.length === 0 && posCategoryId !== 'assemblies' && !search.trim() && categoryChildren.length === 0 && <div className="muted-box">{posCategoryId === 'wholesale-catalog' ? 'No enabled Wholesale Catalog products. Refresh the catalog and try again.' : posCategoryId === 'consignment-catalog' ? 'No active consignment products.' : 'No products inside this category.'}</div>}
+            {!productsLoading && !productSearchError && products.length === 0 && visiblePosAssemblies.length === 0 && search.trim() && <div className="muted-box">No matching products or assemblies.</div>}
+            {!productsLoading && !productSearchError && products.length === 0 && posCategoryId !== 'assemblies' && !search.trim() && categoryChildren.length === 0 && <div className="muted-box">{posCategoryId === 'wholesale-catalog' ? 'No enabled Wholesale Catalog products. Refresh the catalog and try again.' : posCategoryId === 'consignment-catalog' ? 'No active consignment products.' : 'No products inside this category.'}</div>}
             {posCategoryId === 'assemblies' && !visiblePosAssemblies.length && <div className="muted-box">No active PC assemblies. Create one from Products → PC Assemblies.</div>}
           </div>
         </div>
@@ -5068,6 +5019,7 @@ function PartyPaymentEditForm({ document, onClose, onSaved }) {
     : [{ value: 'in', label: 'Receive customer payment' }, { value: 'out', label: 'Refund customer' }];
 
   return <form className="panel-card form-card party-payment-edit-form" onSubmit={saveCorrection}>
+      <SavingOverlay active={busy} />
     <div className="section-title-row">
       <div><span className="eyebrow">Payment correction</span><h3>{document.document_no}</h3><p>{document.party_name || 'Customer / Supplier'} · Changing this updates the party balance, payment account, cashflow classification, cheque record and accounting entry together.</p></div>
       <button type="button" className="secondary-button" onClick={onClose}>Close</button>
@@ -5142,6 +5094,7 @@ function DocumentHeaderEditor({ document, onClose, onSaved, embedded = false }) 
 
   const content = (
     <>
+      <SavingOverlay active={busy} />
       <div className="section-title-row">
         <div>
           <h3>Edit document</h3>
@@ -5281,7 +5234,11 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
   const [productSearch, setProductSearch] = useState('');
   const [categories, setCategories] = useState([]);
   const [selectedCategoryId, setSelectedCategoryId] = useState('all');
-  const [categoryProducts, setCategoryProducts] = useState([]);
+  const { rows: categoryProducts, loading: searchLoading, error: searchError } = useCatalogSearch({
+    query: productSearch, trackInventory: true,
+    categoryIds: !productSearch.trim() ? categoryDescendantIds(categories, selectedCategoryId) : null,
+    uncategorized: !productSearch.trim() && selectedCategoryId === 'uncategorized', limit: 1000
+  });
 
   const [documentNo, setDocumentNo] = useState((isDraftForSameType ? savedDraft?.documentNo : '') || document?.document_no || '');
   const [externalNo, setExternalNo] = useState((isDraftForSameType ? savedDraft?.externalNo : '') || document?.external_document_no || '');
@@ -5342,11 +5299,6 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
     };
     window.localStorage.setItem(documentDraftKey(tabId), JSON.stringify(draft));
   }, [isEditing, tabId, documentType, supplierId, partyCustomerId, documentNo, externalNo, documentDate, shippingMethod, expectedArrivalDate, notes, transitGoodsTotal, lines, paymentLines]);
-
-  useEffect(() => {
-    const timeout = setTimeout(() => loadCategoryProducts(), 200);
-    return () => clearTimeout(timeout);
-  }, [selectedCategoryId, productSearch, categories.length]);
 
   async function loadExistingDocumentItemsAndPayments() {
     if (!document?.id) return;
@@ -5537,27 +5489,6 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
     else setCategories(data || []);
   }
 
-  async function loadCategoryProducts() {
-    const clean = productSearch.trim();
-    const buildQuery = (source) => {
-      let query = supabase.from(source).select('*').eq('is_active', true).eq('track_inventory', true).order('item_code', { ascending: true }).limit(1200);
-      if (clean) {
-        const seed = productSearchSeed(clean);
-        query = query.or(`item_code.ilike.%${seed}%,name.ilike.%${seed}%,barcode.ilike.%${seed}%,brand_name.ilike.%${seed}%,category_name.ilike.%${seed}%`);
-      } else if (selectedCategoryId === 'uncategorized') query = query.is('category_id', null);
-      else {
-        const ids = categoryDescendantIds(categories, selectedCategoryId);
-        if (ids.length) query = query.in('category_id', ids);
-      }
-      return query;
-    };
-    let { data, error: productsError } = await buildQuery('pos_product_catalog_v76');
-    if (productsError && /pos_product_catalog_v76|schema cache|does not exist/i.test(productsError.message || '')) {
-      ({ data, error: productsError } = await buildQuery('product_stock_view'));
-    }
-    if (productsError) setError(productsError.message);
-    else setCategoryProducts(rankProductSearchResults(data || [], clean));
-  }
 
   function startAddProductToLines(product) {
     setSelectedLineProduct(product);
@@ -5766,6 +5697,7 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
 
   return (
     <div className="document-form-panel">
+      <SavingOverlay active={busy} />
       <div className="section-title-row">
         <div>
           <h3>{isEditing ? `Edit ${documentNo}` : (isTransit ? 'New Stock in Transit' : 'New Purchase')}</h3>
@@ -5825,6 +5757,7 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
             <DocumentProductTree
               categories={categories}
               products={categoryProducts}
+              loading={searchLoading} error={searchError}
               selectedCategoryId={selectedCategoryId}
               setSelectedCategoryId={(id) => { setSelectedCategoryId(id); setProductSearch(''); }}
               onProductClick={startAddProductToLines}
@@ -6075,6 +6008,7 @@ function TransitArrivalModal({ document, onClose, onSaved }) {
   }
 
   return <div className="modal-backdrop transit-arrival-backdrop" onMouseDown={(event) => event.target === event.currentTarget && !busy && onClose?.()}>
+      <SavingOverlay active={busy} />
     <form className="modal-card wide-modal transit-arrival-modal" onSubmit={receiveTransit}>
       <div className="section-title-row">
         <div><span className="eyebrow">Stock arrival</span><h3>Receive {document.document_no}</h3><p>Enter the final landed cost per unit after freight and all other charges. Only the increase over the goods cost already recorded will be posted as an arrival/shipping payment.</p></div>
@@ -6227,6 +6161,7 @@ function JobDocumentForm({ document = null, tabId = '', onClose, onSaved, onNumb
 
   return (
     <div className="document-form-panel job-form-panel">
+      <SavingOverlay active={busy} />
       <div className="section-title-row">
         <div>
           <h3>{isEditing ? `Edit Job ${jobNo}` : 'New Job Intake'}</h3>
@@ -6526,7 +6461,11 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
   const [productSearch, setProductSearch] = useState('');
   const [categories, setCategories] = useState([]);
   const [selectedCategoryId, setSelectedCategoryId] = useState('all');
-  const [categoryProducts, setCategoryProducts] = useState([]);
+  const { rows: categoryProducts, loading: searchLoading, error: searchError } = useCatalogSearch({
+    query: productSearch,
+    categoryIds: !productSearch.trim() ? categoryDescendantIds(categories, selectedCategoryId) : null,
+    uncategorized: !productSearch.trim() && selectedCategoryId === 'uncategorized', limit: 1000
+  });
   const [selectedLineProduct, setSelectedLineProduct] = useState(null);
   const [lineDraft, setLineDraft] = useState({ qty: 1, unit_price: 0, unit_cost: 0, discount_type: 'amount', discount_value: 0 });
   const [lines, setLines] = useState(isDraftForQuote && Array.isArray(savedDraft?.lines) ? savedDraft.lines : [emptyQuotationLine()]);
@@ -6541,10 +6480,6 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
     if (isEditing) loadExistingQuotationItems();
     if (documentNo) onNumberReady?.(documentNo);
   }, []);
-
-  useEffect(() => {
-    if (categories.length) loadCategoryProductsForQuotation();
-  }, [categories, selectedCategoryId, productSearch]);
 
   useEffect(() => {
     if (!tabId) return;
@@ -6597,27 +6532,6 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
     else setCategories(data || []);
   }
 
-  async function loadCategoryProductsForQuotation() {
-    const clean = productSearch.trim();
-    const buildQuery = (source) => {
-      let query = supabase.from(source).select('*').eq('is_active', true).order('item_code', { ascending: true }).limit(1200);
-      if (clean) {
-        const seed = productSearchSeed(clean);
-        query = query.or(`item_code.ilike.%${seed}%,name.ilike.%${seed}%,barcode.ilike.%${seed}%,brand_name.ilike.%${seed}%,category_name.ilike.%${seed}%`);
-      } else if (selectedCategoryId === 'uncategorized') query = query.is('category_id', null);
-      else {
-        const ids = categoryDescendantIds(categories, selectedCategoryId);
-        if (ids.length) query = query.in('category_id', ids);
-      }
-      return query;
-    };
-    let { data, error: productsError } = await buildQuery('pos_product_catalog_v76');
-    if (productsError && /pos_product_catalog_v76|schema cache|does not exist/i.test(productsError.message || '')) {
-      ({ data, error: productsError } = await buildQuery('product_stock_view'));
-    }
-    if (productsError) setError(productsError.message);
-    else setCategoryProducts(rankProductSearchResults(data || [], clean));
-  }
 
   async function loadExistingQuotationItems() {
     if (!document?.id || (isDraftForQuote && savedDraft?.lines?.length)) return;
@@ -6814,6 +6728,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
 
   return (
     <div className="document-form-panel quotation-form-panel">
+      <SavingOverlay active={busy} />
       <div className="section-title-row">
         <div>
           <h3>{isEditing ? `Edit ${documentNo}` : isReservation ? 'New Reservation Order' : 'New Quotation'}</h3>
@@ -6863,6 +6778,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
             <DocumentProductTree
               categories={categories}
               products={categoryProducts}
+              loading={searchLoading} error={searchError}
               selectedCategoryId={selectedCategoryId}
               setSelectedCategoryId={(id) => { setSelectedCategoryId(id); setProductSearch(''); }}
               onProductClick={startAddProductToQuote}
@@ -7021,6 +6937,7 @@ function TradeInIntakeForm({ tabId = '', onClose, onSaved, onNumberReady }) {
 
   return (
     <div className="document-form-panel trade-in-form-panel">
+      <SavingOverlay active={busy} />
       <div className="section-title-row">
         <div>
           <h3>New Trade-In</h3>
@@ -8026,7 +7943,7 @@ function CodOrderForm({ document = null, tabId = '', onClose, onSaved, onNumberR
   const [notes, setNotes] = useState(initial.notes || document?.notes || '');
   const [lines, setLines] = useState(useDraft && Array.isArray(initial.lines) && initial.lines.length ? initial.lines : []);
   const [productSearch, setProductSearch] = useState('');
-  const [products, setProducts] = useState([]);
+  const { rows: products, loading: searchLoading, error: searchError } = useCatalogSearch({ query: productSearch });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [stockMessage, setStockMessage] = useState('');
@@ -8040,11 +7957,6 @@ function CodOrderForm({ document = null, tabId = '', onClose, onSaved, onNumberR
     loadPrepaidPaymentMethods();
     if (documentNo) onNumberReady?.(documentNo);
   }, []);
-
-  useEffect(() => {
-    const timeout = setTimeout(() => loadCodProducts(), 180);
-    return () => clearTimeout(timeout);
-  }, [productSearch]);
 
   useEffect(() => {
     if (!tabId) return;
@@ -8068,24 +7980,6 @@ function CodOrderForm({ document = null, tabId = '', onClose, onSaved, onNumberR
     const ordered = sortPaymentMethods(data || []);
     setPaymentMethods(ordered);
     if (ordered.length) setPrepaidPaymentMethodId((current) => current || ordered[0].id);
-  }
-
-  async function loadCodProducts() {
-    const clean = productSearch.trim().replace(/,/g, ' ');
-    const buildQuery = (source) => {
-      let query = supabase.from(source).select('*').eq('is_active', true).order('item_code').limit(clean ? 500 : 60);
-      if (clean) {
-        const seed = productSearchSeed(clean);
-        query = query.or(`item_code.ilike.%${seed}%,name.ilike.%${seed}%,barcode.ilike.%${seed}%,brand_name.ilike.%${seed}%,category_name.ilike.%${seed}%`);
-      }
-      return query;
-    };
-    let { data, error: productError } = await buildQuery('pos_product_catalog_v76');
-    if (productError && /pos_product_catalog_v76|schema cache|does not exist/i.test(productError.message || '')) {
-      ({ data, error: productError } = await buildQuery('product_stock_view'));
-    }
-    if (productError) setError(productError.message);
-    else setProducts(rankProductSearchResults(data || [], clean));
   }
 
   async function loadCodItems() {
@@ -8219,6 +8113,7 @@ function CodOrderForm({ document = null, tabId = '', onClose, onSaved, onNumberR
 
   return (
     <div className="document-form-panel cod-order-form">
+      <SavingOverlay active={busy} />
       <div className="section-title-row cod-form-title-row">
         <div>
           <h3>{isEditing ? `Edit Delivery Order ${documentNo}` : 'New Delivery Order'}</h3>
@@ -8251,6 +8146,7 @@ function CodOrderForm({ document = null, tabId = '', onClose, onSaved, onNumberR
 
         {!prepaidItemsLocked && <div className="cod-product-picker panel-card">
           <input value={productSearch} onChange={(e) => setProductSearch(e.target.value)} placeholder="Search product code, name, or barcode" />
+          <SearchStatus loading={searchLoading} error={searchError} rows={products} />
           <div className="cod-product-results">
             {products.map((product) => { const trackInventory = product.track_inventory !== false; return <button type="button" key={product.product_id} className={`${!trackInventory ? 'non-stock-result' : ''} ${productOriginClass(product)}`} disabled={trackInventory && numberValue(product.available_qty) <= 0} onClick={() => addCodProduct(product)}><strong>{product.item_code}</strong><span>{product.name}</span><ProductOriginBadges product={product} compact /><small>{money(product.selling_price)} | {trackInventory ? `Available: ${numberValue(product.available_qty)}` : 'Non-stock · Always available'}</small></button>; })}
           </div>
@@ -8949,13 +8845,18 @@ function ProductsPage({ assistantTarget = null } = {}) {
     return draft?.form && typeof draft.form === 'object' ? draft : null;
   });
   const [productSection, setProductSection] = useState('products');
-  const [products, setProducts] = useState([]);
   const [categories, setCategories] = useState([]);
   const [consignmentOwners, setConsignmentOwners] = useState([]);
   const [selectedCategoryId, setSelectedCategoryId] = useState('all');
   const [searchBy, setSearchBy] = useState('any');
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState('category');
+  const usingLiveSearch = filterMode === 'search' && Boolean(search.trim());
+  const { rows: products, loading: productsLoading, error: searchError, reload: loadProducts } = useCatalogSearch({
+    query: usingLiveSearch ? search : '', searchBy, activeOnly: false,
+    categoryIds: !usingLiveSearch ? categoryDescendantIds(categories, selectedCategoryId) : null,
+    uncategorized: !usingLiveSearch && selectedCategoryId === 'uncategorized', limit: 1000
+  });
   const [showForm, setShowForm] = useState(Boolean(savedProductDraft));
   const [editingProduct, setEditingProduct] = useState(savedProductDraft?.editingProductId ? { product_id: savedProductDraft.editingProductId } : null);
   const [selectedProduct, setSelectedProduct] = useState(null);
@@ -8977,10 +8878,6 @@ function ProductsPage({ assistantTarget = null } = {}) {
   }, [showForm, form, editingProduct?.product_id]);
 
   useEffect(() => { loadCategories(); loadConsignmentOwners(); }, []);
-  useEffect(() => {
-    const timeout = setTimeout(() => loadProducts(), 180);
-    return () => clearTimeout(timeout);
-  }, [selectedCategoryId, searchBy, search, filterMode, categories.length]);
   useRealtimeRefresh(['products', 'stock_balances', 'stock_movements'], loadProducts);
   useRealtimeRefresh(['categories'], () => { loadCategories(); loadProducts(); });
 
@@ -9012,36 +8909,9 @@ function ProductsPage({ assistantTarget = null } = {}) {
     setConsignmentOwners(data || []);
   }
 
-  async function loadProducts() {
-    setError('');
-    let query = supabase
-      .from('product_stock_view')
-      .select('*')
-      .order('category_path', { ascending: true })
-      .order('item_code', { ascending: true })
-      .limit(1000);
-
-    const cleanSearch = search.trim();
-    const usingLiveSearch = filterMode === 'search' && cleanSearch.length > 0;
-
-    if (!usingLiveSearch) {
-      if (selectedCategoryId === 'uncategorized') query = query.is('category_id', null);
-      else if (selectedCategoryId !== 'all') {
-        const ids = categoryDescendantIds(categories, selectedCategoryId);
-        query = query.in('category_id', ids.length ? ids : [selectedCategoryId]);
-      }
-    }
-
-    if (usingLiveSearch) query = applySearchToProductQuery(query, searchBy, cleanSearch);
-
-    const { data, error: productError } = await query;
-    if (productError) setError(productError.message);
-    else {
-      const nextRows = usingLiveSearch ? rankProductSearchResults(data || [], cleanSearch, searchBy) : data || [];
-      setProducts(nextRows);
-      setSelectedProduct((current) => current && nextRows.some((row) => row.product_id === current.product_id) ? current : null);
-    }
-  }
+  useEffect(() => {
+    if (!productsLoading) setSelectedProduct((current) => current && products.some((row) => row.product_id === current.product_id) ? current : null);
+  }, [products, productsLoading]);
 
   async function openNewProduct() {
     if (showForm && !window.confirm('Discard the unfinished product form and start a new product?')) return;
@@ -9362,6 +9232,7 @@ function ProductsPage({ assistantTarget = null } = {}) {
         />
 
         <div className="inventory-main">
+          <SearchStatus loading={productsLoading} error={searchError} rows={products} />
           <div className="inventory-search-bar">
             <select value={searchBy} onChange={(e) => { setSearchBy(e.target.value); if (search.trim()) setFilterMode('search'); }}>
               {PRODUCT_SEARCH_FIELDS.map((field) => <option key={field.value} value={field.value}>{field.label}</option>)}
@@ -9473,7 +9344,7 @@ function ProductsPage({ assistantTarget = null } = {}) {
                     </td>
                   </tr>
                 ))}
-                {products.length === 0 && <EmptyRow colSpan={13} text="No products found." />}
+                {!productsLoading && !searchError && products.length === 0 && <EmptyRow colSpan={13} text="No products found." />}
               </tbody>
             </table>
           </div>
@@ -9485,7 +9356,7 @@ function ProductsPage({ assistantTarget = null } = {}) {
 }
 
 
-function DocumentProductTree({ categories, products, selectedCategoryId, setSelectedCategoryId, onProductClick, searchText = '' }) {
+function DocumentProductTree({ categories, products, selectedCategoryId, setSelectedCategoryId, onProductClick, searchText = '', loading = false, error = '' }) {
   const [expanded, setExpanded] = useState(() => new Set(['root']));
   const hasSearch = searchText.trim().length > 0;
 
@@ -9587,6 +9458,7 @@ function DocumentProductTree({ categories, products, selectedCategoryId, setSele
 
   return (
     <div className="document-product-tree">
+      <SearchStatus loading={loading} error={error} rows={products} />
       <div className={selectedCategoryId === 'all' ? 'tree-root-row active' : 'tree-root-row'}>
         <button type="button" className="tree-expand-button" onClick={() => toggleExpanded('root')}>{rootExpanded ? '−' : '+'}</button>
         <button type="button" className="tree-root" onClick={() => setSelectedCategoryId('all')}>
@@ -9595,8 +9467,8 @@ function DocumentProductTree({ categories, products, selectedCategoryId, setSele
       </div>
       {rootExpanded && (
         <div className="tree-folder-children">
-          {rootCategories.map((cat) => renderCategory(cat, 0))}
-          {uncategorizedProducts.length > 0 && (
+          {hasSearch ? products.map(renderProduct) : rootCategories.map((cat) => renderCategory(cat, 0))}
+          {!hasSearch && uncategorizedProducts.length > 0 && (
             <div className="tree-folder-block">
               <div className={selectedCategoryId === 'uncategorized' ? 'tree-folder-row active' : 'tree-folder-row'}>
                 <button type="button" className="tree-expand-button" onClick={() => toggleExpanded('uncategorized')}>{expanded.has('uncategorized') ? '−' : '+'}</button>
@@ -9605,7 +9477,7 @@ function DocumentProductTree({ categories, products, selectedCategoryId, setSele
               {expanded.has('uncategorized') && uncategorizedProducts.map(renderProduct)}
             </div>
           )}
-          {products.length === 0 && <div className="muted-box">No products match this category/search.</div>}
+          {!loading && !error && products.length === 0 && <div className="muted-box">No products match this category/search.</div>}
         </div>
       )}
     </div>
@@ -9899,6 +9771,7 @@ function StockConditionTransferForm({ onClose, onSaved }) {
   }
 
   return <div className="document-form-panel stock-condition-form">
+      <SavingOverlay active={busy} />
     <div className="section-title-row"><div><h3>Stock Condition Transfer</h3><p>Move the same physical units between Sellable, Damaged, and Checking. This creates an audit document but no cashflow and no cost change.</p></div><button type="button" className="secondary-button" onClick={onClose}>Close</button></div>
     {error && <div className="error-box">{error}</div>}
     <form onSubmit={saveTransfer}>
@@ -9974,6 +9847,7 @@ function ConsignmentDocumentForm({ documentType = 'consignment_intake', onClose,
   }
 
   return <div className="document-form-panel consignment-form">
+      <SavingOverlay active={busy} />
     <div className="section-title-row"><div><h3>{isReturn ? 'Consignment Return to Owner' : 'Consignment Intake'}</h3><p>{isReturn ? 'Return unsold or damaged consignment stock to its owner without creating cash movement.' : 'Receive stock owned by another person. Their agreed payout becomes product cost; the payable is created only when the item sells.'}</p></div><button type="button" className="secondary-button" onClick={onClose}>Close</button></div>
     {error && <div className="error-box">{error}</div>}
     <form onSubmit={saveConsignment}>
@@ -10064,6 +9938,7 @@ function StockAdjustmentForm({ onClose, onSaved }) {
 
   return (
     <form className="inventory-adjustment-form" onSubmit={saveAdjustment}>
+      <SavingOverlay active={busy} />
       <div className="section-title-row"><div><h3>New Stock Adjustment</h3><p>Correct counted quantities without changing product cost, selling price, cash, or bank balances.</p></div><button type="button" className="secondary-button" onClick={onClose}>Close</button></div>
       {error && <div className="error-box">{error}</div>}
       <div className="panel-card inventory-adjustment-header"><label>Document number<input value="Assigned on save" readOnly /></label><label>Date<input type="date" value={documentDate} onChange={(e) => setDocumentDate(e.target.value)} /></label><label className="wide-field">Reason <InfoTip text="Explain why the physical count is being corrected. This note stays with the audit document." /><input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Example: physical stock count correction" required /></label></div>
@@ -10580,6 +10455,7 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
   const [showPaymentForm, setShowPaymentForm] = useState(false);
   const [editForm, setEditForm] = useState({ name: '', phone: '', address: '', is_customer: true, is_supplier: false });
   const [savingProfile, setSavingProfile] = useState(false);
+  const [savingDocument, setSavingDocument] = useState(false);
   const [deletingProfile, setDeletingProfile] = useState(false);
   const [paymentForm, setPaymentForm] = useState({ amount: '', method_id: '', document_type: 'customer_payment', note: '', cheque_number: '', cheque_date: todayInputDate(), cheque_bank_name: '' });
   const [previewDocumentId, setPreviewDocumentId] = useState('');
@@ -10986,6 +10862,9 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
 
   async function saveBalancePayment(event) {
     event.preventDefault();
+    if (savingDocument) return;
+    setSavingDocument(true);
+    try {
     setError('');
     setMessage('');
     if (!selectedId) {
@@ -11038,6 +10917,11 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
     setMessage(`${documentTypeLabel(data?.document_type)} ${data?.document_no} saved. New outstanding: ${data?.new_outstanding < 0 ? '-' : ''}${money(Math.abs(Number(data?.new_outstanding || 0)))}`);
     await loadRows();
     await loadTransactions(selectedId);
+    } catch (saveError) {
+      setError(saveError.message || 'The payment document could not be saved.');
+    } finally {
+      setSavingDocument(false);
+    }
   }
 
   const filteredRows = rows.filter((row) => {
@@ -11073,6 +10957,7 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
     const paymentShareMessage = lastPaymentShare ? partyPaymentWhatsAppMessage(lastPaymentShare, companySettings) : '';
     return (
       <section className="page-section party-detail-page">
+        <SavingOverlay active={savingDocument} label="Saving payment…" />
         <div className="party-detail-hero panel-card">
           <div className="party-hero-identity">
             <button className="secondary-button party-back-button" onClick={() => setSelectedId('')}>← Back</button>
@@ -11294,6 +11179,7 @@ function CashflowPage() {
   const [showCloseRegister, setShowCloseRegister] = useState(false);
   const [registerForm, setRegisterForm] = useState({ opening_cash: '', counted_cash: '', note: '' });
   const [registerBusy, setRegisterBusy] = useState(false);
+  const [savingDocument, setSavingDocument] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
 
@@ -11446,6 +11332,9 @@ function CashflowPage() {
 
   async function saveManualMovement(event) {
     event.preventDefault();
+    if (savingDocument) return;
+    setSavingDocument(true);
+    try {
     setError('');
     setMessage('');
     const amount = Number(manualForm.amount || 0);
@@ -11475,6 +11364,9 @@ function CashflowPage() {
     setShowAdd(false);
     setMessage(`${documentTypeLabel(data?.document_type)} ${data?.document_no} saved with its cashflow transaction.`);
     await Promise.all([loadEntries(), loadCashAccounts(), loadRegisterState()]);
+    } catch (saveError) {
+      setError(saveError.message || 'The cashflow document could not be saved.');
+    } finally { setSavingDocument(false); }
   }
 
   function openManualMovement(entryType) {
@@ -11486,6 +11378,9 @@ function CashflowPage() {
 
   async function saveAccountTransfer(event) {
     event.preventDefault();
+    if (savingDocument) return;
+    setSavingDocument(true);
+    try {
     setError(''); setMessage('');
     const amount = numberValue(transferForm.amount);
     if (!transferForm.from_payment_method_id || !transferForm.to_payment_method_id) { setError('Select both transfer accounts.'); return; }
@@ -11503,6 +11398,9 @@ function CashflowPage() {
     setTransferForm((form) => ({ ...form, amount: '', description: '', transfer_date: todayInputDate() }));
     setMessage(`${data?.document_no}: ${money(data?.amount)} transferred from ${data?.from_account} to ${data?.to_account}.`);
     await Promise.all([loadEntries(), loadCashAccounts(), loadRegisterState()]);
+    } catch (saveError) {
+      setError(saveError.message || 'The transfer document could not be saved.');
+    } finally { setSavingDocument(false); }
   }
 
   async function exportCashflow(mode) {
@@ -11598,6 +11496,7 @@ function CashflowPage() {
 
   return (
     <section className="page-section cashflow-v17">
+      <SavingOverlay active={savingDocument} />
       <div className="page-actions">
         <div>
           <h3>Cashflow</h3>

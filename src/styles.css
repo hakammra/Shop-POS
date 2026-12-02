@@ -6629,3 +6629,38 @@ body.pos-resizing {
   .pos-page-v16 .bill-card-controls input,
   .pos-page-v16 .bill-card-controls select { min-height: 36px; padding: 7px 8px; font-size: 14px; }
 }
+
+/* Shared catalog feedback and viewport-level save/customer dialogs. Portals
+   keep these clear of desktop workspace zoom and mobile scroll containers. */
+.app-spinner { display: inline-block; flex: 0 0 auto; width: 18px; height: 18px; border: 2px solid #cddfeb; border-top-color: #1688bd; border-radius: 50%; animation: app-spin .75s linear infinite; }
+@keyframes app-spin { to { transform: rotate(360deg); } }
+.catalog-search-status { display: flex; align-items: center; gap: 9px; min-height: 40px; padding: 9px 12px; color: #426175; font-size: 13px; }
+.search-similar-badge { display: inline-block; padding: 3px 7px; border: 1px solid #e5bb66; border-radius: 5px; background: #fff6df; color: #83580c; font-size: 11px; font-weight: 700; font-style: normal; }
+.document-saving-backdrop { position: fixed; inset: 0; z-index: 10000; display: grid; place-items: center; padding: 20px; background: #132c44a6; backdrop-filter: blur(3px); cursor: progress; }
+.document-saving-card { display: grid; justify-items: center; gap: 17px; width: min(360px, 100%); padding: 34px 24px; border: 1px solid #d9e7f0; border-radius: 18px; background: white; color: #18374c; box-shadow: 0 18px 70px #102c5040; text-align: center; outline: none; }
+.document-saving-card strong { font-size: 20px; }
+.document-saving-card p { margin: 0; color: #5d7382; font-size: 14px; }
+.saving-spinner { width: 46px; height: 46px; border-width: 4px; }
+.pos-customer-search-trigger { display: flex; width: 100%; min-height: 44px; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; border: 1px solid #b9ccd9; border-radius: 6px; background: #fff; color: #17394f; text-align: left; }
+.pos-customer-search-trigger span { overflow: hidden; text-overflow: ellipsis; font-size: 15px; font-weight: 700; }
+.pos-customer-search-trigger small { flex-shrink: 0; color: #1677a2; font-size: 12px; }
+.customer-search-backdrop { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: flex-start; justify-content: center; padding: min(6vh, 40px) 16px 16px; background: #132c4499; }
+.customer-search-dialog { display: flex; flex-direction: column; gap: 13px; width: min(620px,100%); max-height: calc(100dvh - 60px); min-height: 0; padding: 22px; border-radius: 14px; background: #fff; color: #17394f; box-shadow: 0 20px 70px #102c5040; }
+.customer-search-dialog h3 { margin: 0; font-size: 21px; }
+.customer-search-dialog .section-title-row { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 12px; margin: 0; }
+.customer-search-dialog .section-title-row button { flex: 0 0 auto; width: auto; min-height: 36px; padding: 7px 12px; border: 1px solid #c9dbe6; background: #edf4f8; color: #244357; }
+.customer-search-dialog label { display: grid; gap: 7px; height: auto; min-height: 0; font-size: 14px; color: #244357; font-weight: 600; }
+.customer-search-dialog input[type=search] { width: 100%; min-height: 46px; font-size: 16px; padding: 11px 12px; border: 1px solid #a3bfce; border-radius: 7px; background: #fff; color: #17394f; }
+.customer-search-results { min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: grid; gap: 5px; }
+.customer-search-result { display: grid; width: 100%; gap: 5px; padding: 12px; border: 1px solid #dce7ee; border-radius: 7px; background: #f8fbfd; color: #244357; text-align: left; }
+.customer-search-result strong { font-size: 16px; }
+.customer-search-result span { font-size: 14px; }
+.customer-search-result small { font-size: 12px; color: #617889; }
+.customer-search-result:hover, .customer-search-result:focus-visible, .customer-search-result.selected { border-color: #1688bd; background: #ebf7ff; }
+.customer-search-result.walkin { flex-shrink: 0; }
+@media (max-width: 760px) {
+  .customer-search-backdrop { padding: 10px; }
+  .customer-search-dialog { max-height: calc(100dvh - 20px); padding: 16px; border-radius: 11px; }
+  .pos-customer-search-trigger { min-height: 46px; }
+}
+@media (prefers-reduced-motion: reduce) { .app-spinner { animation-duration: 2s; } }
