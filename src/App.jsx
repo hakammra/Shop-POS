@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useCatalogSearch } from './lib/useCatalogSearch';
 import SearchStatus from './components/SearchStatus';
 import SavingOverlay from './components/SavingOverlay';
+import PosSaveDialog from './components/PosSaveDialog';
 import CustomerPicker from './components/CustomerPicker';
 import { supabase } from './lib/supabaseClient';
 import { createPartyTransactionHistoryPdf } from './lib/partyTransactionHistoryPdf';
@@ -3101,7 +3102,6 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
 
   return (
     <section className="page-section pos-page pos-page-v16">
-      <SavingOverlay active={saving} />
       {message && <div className={message.toLowerCase().includes('saved') ? 'notice success' : message.toLowerCase().includes('available stock') || message.toLowerCase().includes('maximum available') || message.toLowerCase().includes('quantity limited') ? 'notice stock-limit-notice' : 'error-box'}>{message}</div>}
 
       <div className="pos-command-bar">
@@ -3337,11 +3337,11 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
         </div>
       </div>
 
-      {savedInvoiceReceipt && <div className="payment-screen-backdrop">
-        <div className="pos-save-success-card">
-          <div className="pos-save-success-icon">✓</div>
+      <PosSaveDialog open={saving || Boolean(savedInvoiceReceipt)} saving={saving}>
+        {savedInvoiceReceipt && <div className="pos-save-success-content">
+          <div className="pos-save-success-icon" aria-hidden="true">✓</div>
           <div className="pos-save-success-copy">
-            <span>{savedInvoiceReceipt.document.document_type === 'unconfirmed_sale' ? 'Shared draft saved' : 'Invoice saved successfully'}</span>
+            <span role="status">{savedInvoiceReceipt.document.document_type === 'unconfirmed_sale' ? 'Shared draft saved' : 'Invoice saved successfully'}</span>
             <h3>{savedInvoiceReceipt.document.document_no}</h3>
             <p>{money(savedInvoiceReceipt.document.total_amount)} has been saved to Documents{savedInvoiceReceipt.document.document_type === 'unconfirmed_sale' ? ' as a shared draft, with its items reserved and payment still unposted' : ''}. Choose what you want to do next.</p>
           </div>
@@ -3365,8 +3365,8 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
             }}>WhatsApp</button>
             <button className="secondary-button" onClick={() => setSavedInvoiceReceipt(null)}>Continue to New Sale</button>
           </div>
-        </div>
-      </div>}
+        </div>}
+      </PosSaveDialog>
 
       {showReturnLookup && <div className="modal-backdrop return-lookup-backdrop"><div className="modal-card return-lookup-modal">
         <div className="section-title-row"><div><h3>Return or Exchange from Invoice</h3><p>Choose an invoice for {selectedCustomer?.name || 'Walk-in Customer'}, then return at the original sold price.</p></div><button className="secondary-button" onClick={() => setShowReturnLookup(false)}>Close</button></div>
