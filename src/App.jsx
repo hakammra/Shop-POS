@@ -1529,6 +1529,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
     uncategorized: !search.trim() && posCategoryId === 'uncategorized', limit: 1000
   });
   const [customers, setCustomers] = useState([]);
+  const [customerSearchResultsTarget, setCustomerSearchResultsTarget] = useState(null);
   const [paymentMethods, setPaymentMethods] = useState([]);
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState(false);
@@ -2652,6 +2653,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   function addPaymentLine(method, amountOverride = null) {
     if (method?.is_paid_method === false && !selectedCustomer) {
       setMessage('Select a customer before using Credit or keeping any balance.');
+      setShowPaymentPanel(false);
       document.querySelector('.pos-customer-search-trigger')?.click();
       return;
     }
@@ -2842,6 +2844,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       || (total < 0 && !fullySettledWalkInRefund);
     if (!isUnconfirmed && requiresCustomer && !activeBill.customerId) {
       setMessage('Select a customer first when a refund or sale leaves credit, overpayment, or any outstanding balance. A fully paid walk-in refund can be saved without a profile.');
+      setShowPaymentPanel(false);
       document.querySelector('.pos-customer-search-trigger')?.click();
       return;
     }
@@ -3144,9 +3147,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
         <label>Invoice No.<input value={activeBill.documentNo || ''} disabled={Boolean(activeBill.editInvoiceId)} title={activeBill.editInvoiceId ? 'The original invoice number is retained during a correction' : ''} placeholder="Assigned on save" onFocus={selectAllText} onChange={(e) => updateActiveBill({ documentNo: e.target.value })} /></label>
         {activeBill.editInvoiceId && <label>Document date<input type="date" max={todayInputDate()} value={activeBill.editInvoiceDocumentDate || todayInputDate()} onChange={(event) => updateActiveBill({ editInvoiceDocumentDate: event.target.value })} /></label>}
         <div className="pos-customer-picker">
-          <label>Customer
-            <CustomerPicker key={activeBill.id} value={activeBill.customerId} customers={customers} onSelect={setCustomer} />
-          </label>
+          <CustomerPicker key={activeBill.id} value={activeBill.customerId} customers={customers} onSelect={setCustomer} resultsTarget={customerSearchResultsTarget} />
           <div className="pos-customer-shortcuts">
             <button
               type="button"
@@ -3166,6 +3167,8 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
         </div>
         <div className={`customer-balance-chip balance-chip-v16 ${currentOutstanding < 0 ? 'has-credit' : currentOutstanding > 0 ? 'has-due' : ''}`}><strong>{customerBalanceText}</strong><small>Details and credit use are available in F10 Payment.</small></div>
       </div>
+
+      <div ref={setCustomerSearchResultsTarget} className="pos-customer-search-results-host" />
 
       {showCustomerPanel && (
         <form className="quick-customer-card" onSubmit={addCustomer}>
