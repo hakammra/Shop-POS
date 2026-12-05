@@ -4,6 +4,9 @@ import SearchStatus from './components/SearchStatus';
 import SavingOverlay from './components/SavingOverlay';
 import PosSaveDialog from './components/PosSaveDialog';
 import CustomerPicker from './components/CustomerPicker';
+import PaymentAccountLedger from './components/PaymentAccountLedger';
+import { createLatestRequest } from './lib/catalogSearch';
+import { isManualCashflowDocument } from './lib/cashflowLedger';
 import { supabase } from './lib/supabaseClient';
 import { createPartyTransactionHistoryPdf } from './lib/partyTransactionHistoryPdf';
 import { BALANCE_APPLIED_KEY, UNPAID_BALANCE_KEY, buildPaymentAllocationRows, signedPaymentAmount } from './lib/reportPaymentAllocation';
@@ -71,6 +74,7 @@ const STAFF_PERMISSION_GROUPS = [
     label: 'Finance',
     items: [
       { key: 'manage_cashflow', label: 'View and add cashflow entries', default: false },
+      { key: 'delete_cashflow_documents', label: 'Delete manual inflows, outflows and account transfers', default: false },
       { key: 'view_reports', label: 'View profit, payment and sales reports', default: false },
       { key: 'assistant_business_data', label: 'Allow AI to read customer, supplier and financial data', default: false }
     ]
@@ -928,7 +932,7 @@ function PosApplication() {
         {activePage === 'stock' && <StockPage onOpenDocuments={() => setActivePage('documents')} />}
         {activePage === 'warranty' && <WarrantyPage />}
         {activePage === 'reports' && <ReportsPage />}
-        {activePage === 'cashflow' && <CashflowPage />}
+        {activePage === 'cashflow' && <CashflowPage permissions={activeStaff.permissions || {}} isAdmin={activeStaff.role === 'admin'} />}
         {activePage === 'accounting' && <AccountingPage activeStaff={activeStaff} />}
         {activePage === 'customers_suppliers' && <CustomersSuppliersPage isAdmin={activeStaff.role === 'admin'} customerTarget={customerProfileTarget} onCustomerTargetHandled={() => setCustomerProfileTarget(null)} />}
         {activePage === 'online_orders' && <OnlineOrdersPage />}
@@ -4503,6 +4507,20 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
       await loadDocuments();
       return;
     }
+    if (isManualCashflowDocument(selected)) {
+      if (!can('delete_cashflow_documents') || !can('manage_cashflow')) { setError('Delete manual cashflow documents permission required.'); return; }
+      if (!window.confirm(`Delete ${selected.document_no}? ${selected.document_type === 'account_transfer' ? 'Both sides of this transfer' : 'This manual cashflow movement'} and its accounting effects will be removed; account balances and registers will be recalculated.`)) return;
+      setBusyAction(true); setError(''); setMessage('');
+      try {
+        const { error: deleteError } = await supabase.rpc('delete_manual_cashflow_document_v91', { p_document_id: selected.id });
+        if (deleteError) throw deleteError;
+        setMessage(`${selected.document_no} deleted and its cashflow effects reversed.`);
+        await loadDocuments();
+      } catch (deleteError) {
+        setError(/delete_manual_cashflow_document_v91|schema cache|could not find/i.test(deleteError.message || '') ? 'Run migration 091_cashflow_deletion_and_account_ledger.sql in Supabase, then refresh.' : deleteError.message);
+      } finally { setBusyAction(false); }
+      return;
+    }
     if (!can('delete_documents')) { setError('Document deletion permission required.'); return; }
     if (selected.document_type === 'unconfirmed_sale') {
       if (!window.confirm(`Delete internal sale ${selected.document_no}? Its reserved stock will be released.`)) return;
@@ -4559,7 +4577,9 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
   const canEditSelected = selected && ['invoice', 'unconfirmed_sale', 'purchase', 'stock_in_transit', 'quotation', 'cod_order', 'customer_payment', 'supplier_payment'].includes(selected.document_type) && canManageDocumentType(selected.document_type);
   const canDeleteSelected = selected?.document_type === 'invoice'
     ? can('delete_sales_documents')
-    : ['unconfirmed_sale', 'purchase', 'stock_in_transit', 'stock_adjustment'].includes(selected?.document_type) && can('delete_documents');
+    : isManualCashflowDocument(selected)
+      ? can('manage_cashflow') && can('delete_cashflow_documents')
+      : ['unconfirmed_sale', 'purchase', 'stock_in_transit', 'stock_adjustment'].includes(selected?.document_type) && can('delete_documents');
   const activeDocumentTab = documentTabs.find((tab) => tab.id === activeDocumentTabId) || documentTabs[0];
 
   function closeDocumentTab(tabId) {
@@ -11156,7 +11176,8 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
 }
 
 
-function CashflowPage() {
+function CashflowPage({ permissions = {}, isAdmin = false }) {
+  const canDeleteCashflow = isAdmin || permissions.delete_cashflow_documents === true;
   const [entries, setEntries] = useState([]);
   const [paymentMethods, setPaymentMethods] = useState([]);
   const [transferPaymentMethods, setTransferPaymentMethods] = useState([]);
@@ -11169,6 +11190,14 @@ function CashflowPage() {
   const [paymentAccountHistory, setPaymentAccountHistory] = useState([]);
   const [paymentAccountHistoryLoading, setPaymentAccountHistoryLoading] = useState(false);
   const [paymentAccountHistoryError, setPaymentAccountHistoryError] = useState('');
+  const [paymentAccountHasMore, setPaymentAccountHasMore] = useState(false);
+  const [paymentAccountLoadingMore, setPaymentAccountLoadingMore] = useState(false);
+  const [deletingCashflowDocument, setDeletingCashflowDocument] = useState('');
+  const accountHistoryRequests = useRef(null);
+  if (!accountHistoryRequests.current) accountHistoryRequests.current = createLatestRequest();
+  const selectedAccountId = selectedPaymentAccount?.payment_method_id || '';
+  const selectedAccountIdRef = useRef(selectedAccountId);
+  selectedAccountIdRef.current = selectedAccountId;
   const [manualForm, setManualForm] = useState({ entry_type: 'cash_out', payment_method_id: '', amount: '', description: '' });
   const [transferForm, setTransferForm] = useState({ from_payment_method_id: '', to_payment_method_id: '', amount: '', transfer_date: todayInputDate(), description: '' });
   const [previewDocumentId, setPreviewDocumentId] = useState('');
@@ -11199,6 +11228,14 @@ function CashflowPage() {
   useRealtimeRefresh(['company_settings'], () => fetchCompanySettings().then(setCompanySettings).catch(() => {}));
   useRealtimeRefresh(['register_shifts', 'cashflow_entries'], loadRegisterState);
   useRealtimeRefresh(['cheque_payments'], loadChequePayments);
+
+  useEffect(() => {
+    if (selectedAccountId) loadPaymentAccountHistory(selectedAccountId);
+    return () => accountHistoryRequests.current.cancel();
+  }, [selectedAccountId]);
+  useRealtimeRefresh(['cashflow_entries', 'documents', 'payment_methods'], () => {
+    if (selectedAccountId) loadPaymentAccountHistory(selectedAccountId);
+  });
 
   async function loadChequePayments() {
     const { data, error: chequeError } = await supabase.from('cheque_payments').select('id, document_id, direction, amount, cheque_number, cheque_date, bank_name, status, created_at, payment_methods(name), documents(document_no, document_type)').order('cheque_date', { ascending: false }).limit(200);
@@ -11311,23 +11348,55 @@ function CashflowPage() {
     setCashAccounts(data || []);
   }
 
-  async function openPaymentAccount(account) {
+  function openPaymentAccount(account) {
     setSelectedPaymentAccount(account);
     setPaymentAccountHistory([]);
+    setPaymentAccountHasMore(false);
     setPaymentAccountHistoryError('');
     setPaymentAccountHistoryLoading(true);
-    const { data, error: historyError } = await supabase
-      .from('cashflow_entries')
-      .select('id, document_id, entry_type, amount, description, created_at, documents(document_no, document_type, status, document_date)')
-      .eq('payment_method_id', account.payment_method_id)
-      .order('created_at', { ascending: false })
-      .limit(250);
-    setPaymentAccountHistoryLoading(false);
-    if (historyError) {
-      setPaymentAccountHistoryError(historyError.message);
-      return;
+  }
+
+  async function loadPaymentAccountHistory(accountId, append = false) {
+    const request = accountHistoryRequests.current.start();
+    const isCurrent = () => request.isCurrent() && selectedAccountIdRef.current === accountId;
+    setPaymentAccountHistoryError('');
+    setPaymentAccountHistoryLoading(!append);
+    setPaymentAccountLoadingMore(append);
+    try {
+      const { data, error: historyError } = await supabase.rpc('get_payment_account_history_v91', {
+        p_payment_method_id: accountId, p_limit: 250, p_offset: append ? paymentAccountHistory.length : 0
+      }).abortSignal(request.signal);
+      if (!isCurrent()) return;
+      if (historyError) throw historyError;
+      setPaymentAccountHistory((current) => append ? [...new Map([...current, ...(data?.entries || [])].map((row) => [row.id, row])).values()] : data?.entries || []);
+      setPaymentAccountHasMore(data?.has_more === true);
+      if (data?.account) setSelectedPaymentAccount((current) => current?.payment_method_id === accountId ? data.account : current);
+    } catch (historyError) {
+      if (!isCurrent()) return;
+      setPaymentAccountHistoryError(/get_payment_account_history_v91|schema cache|could not find/i.test(historyError.message || '')
+        ? 'Run migration 091_cashflow_deletion_and_account_ledger.sql in Supabase, then refresh.' : historyError.message);
+    } finally {
+      if (isCurrent()) { setPaymentAccountHistoryLoading(false); setPaymentAccountLoadingMore(false); }
     }
-    setPaymentAccountHistory(data || []);
+  }
+
+  async function deleteCashflowMovement(entry) {
+    if (!canDeleteCashflow || deletingCashflowDocument || !entry.document_id || !isManualCashflowDocument(entry.documents)) return;
+    const reference = entry.documents.document_no || 'this manual movement';
+    if (!window.confirm(`Delete ${reference}? ${entry.documents.document_type === 'account_transfer' ? 'Both sides of this transfer' : 'This manual cashflow movement'} and its accounting effects will be removed; account balances and registers will be recalculated.`)) return;
+    setDeletingCashflowDocument(entry.document_id); setError(''); setMessage(''); setPaymentAccountHistoryError('');
+    try {
+      const { error: deleteError } = await supabase.rpc('delete_manual_cashflow_document_v91', { p_document_id: entry.document_id });
+      if (deleteError) throw deleteError;
+      setMessage(`${reference} deleted and its cashflow effects reversed.`);
+      await Promise.all([loadEntries(), loadCashAccounts(), loadRegisterState(), loadChequePayments(),
+        selectedAccountIdRef.current ? loadPaymentAccountHistory(selectedAccountIdRef.current) : Promise.resolve()]);
+    } catch (deleteError) {
+      const detail = /delete_manual_cashflow_document_v91|schema cache|could not find/i.test(deleteError.message || '')
+        ? 'Run migration 091_cashflow_deletion_and_account_ledger.sql in Supabase, then refresh.' : deleteError.message;
+      setError(detail);
+      if (selectedAccountIdRef.current) setPaymentAccountHistoryError(detail);
+    } finally { setDeletingCashflowDocument(''); }
   }
 
   async function saveManualMovement(event) {
@@ -11581,7 +11650,7 @@ function CashflowPage() {
                 <td>{documentTypeLabel(entry.documents?.document_type)}</td>
                 <td className="description-cell">{entry.description || '-'}</td>
                 <td className={entry.entry_type === 'cash_out' ? 'negative-balance' : entry.entry_type === 'cash_in' ? 'positive-balance' : ''}><strong>{entry.entry_type === 'cash_out' ? '-' : entry.entry_type === 'cash_in' ? '+' : ''}{money(entry.amount)}</strong></td>
-                <td><button className="small-button" disabled={!entry.document_id} onClick={(event) => { event.stopPropagation(); if (entry.document_id) setPreviewDocumentId(entry.document_id); }}>View</button></td>
+                <td><div className="cashflow-row-actions" onClick={(event) => event.stopPropagation()}><button className="small-button" disabled={!entry.document_id || Boolean(deletingCashflowDocument)} onClick={() => { if (entry.document_id) setPreviewDocumentId(entry.document_id); }}>View</button>{canDeleteCashflow && entry.document_id && isManualCashflowDocument(entry.documents) && <button type="button" className="small-button danger" disabled={Boolean(deletingCashflowDocument)} onClick={() => deleteCashflowMovement(entry)}>{deletingCashflowDocument === entry.document_id ? 'Deleting…' : 'Delete'}</button>}</div></td>
               </tr>
             ))}
             {filteredEntries.length === 0 && <EmptyRow colSpan={9} text="No cashflow entries found for this date range." />}
@@ -11621,12 +11690,8 @@ function CashflowPage() {
             <div className="section-title-row"><div><span className={`payment-account-category ${category}`}>{categoryLabel}</span><h3>{selectedPaymentAccount.payment_method_name}</h3><p>{selectedPaymentAccount.affects_cashflow === false ? 'These movements update this account balance but are excluded from Cash In, Cash Out, Net and the daily register.' : 'All-time payment-account movements. The newest transactions are shown first.'}</p></div><button type="button" className="secondary-button" onClick={() => setSelectedPaymentAccount(null)}>Close</button></div>
             <div className={`payment-account-history-summary ${category}`}><span>{category === 'credit' ? 'Recorded credit activity' : 'Current balance'}</span><strong className={numberValue(displayedAmount) < 0 ? 'negative-balance' : ''}>{signedMoney(displayedAmount)}</strong><small>{numberValue(selectedPaymentAccount.usage_count)} recorded use{numberValue(selectedPaymentAccount.usage_count) === 1 ? '' : 's'}{selectedPaymentAccount.is_active ? '' : ' · Inactive payment type'}</small></div>
             {paymentAccountHistoryError && <div className="error-box">{paymentAccountHistoryError}</div>}
-            {paymentAccountHistoryLoading ? <div className="muted-box">Loading transactions...</div> : <div className="table-wrap payment-account-history-table"><table><thead><tr><th>Date</th><th>Direction</th><th>Document</th><th>Type</th><th>Description</th><th>Amount</th><th></th></tr></thead><tbody>{paymentAccountHistory.map((entry) => {
-              const directionLabel = entry.entry_type === 'non_cash' ? 'Credit / account' : entry.documents?.document_type === 'account_transfer' ? `Transfer ${entry.entry_type === 'cash_out' ? 'out' : 'in'}` : `${selectedPaymentAccount.affects_cashflow === false ? 'Account' : 'Cash'} ${entry.entry_type === 'cash_out' ? 'out' : 'in'}`;
-              const entryDate = entry.documents?.document_type === 'account_transfer' ? entry.documents.document_date || entry.created_at : entry.created_at;
-              return <tr key={entry.id}><td>{entry.documents?.document_type === 'account_transfer' ? fmtDate(entryDate) : new Date(entryDate).toLocaleString('en-LK')}</td><td><span className={`cash-direction-pill ${entry.entry_type}`}>{directionLabel}</span></td><td>{entry.documents?.document_no || '-'}</td><td>{documentTypeLabel(entry.documents?.document_type)}</td><td className="description-cell">{entry.description || '-'}</td><td className={entry.entry_type === 'cash_out' ? 'negative-balance' : entry.entry_type === 'cash_in' ? 'positive-balance' : ''}><strong>{entry.entry_type === 'cash_out' ? '-' : entry.entry_type === 'cash_in' ? '+' : ''}{money(entry.amount)}</strong></td><td><button type="button" className="small-button" disabled={!entry.document_id} onClick={() => { if (entry.document_id) { setSelectedPaymentAccount(null); setPreviewDocumentId(entry.document_id); } }}>View</button></td></tr>;
-            })}{!paymentAccountHistory.length && <EmptyRow colSpan={7} text="No transactions have been recorded for this payment type yet." />}</tbody></table></div>}
-            {paymentAccountHistory.length >= 250 && <small className="muted-text">Showing the latest 250 transactions.</small>}
+            {paymentAccountHistoryLoading ? <div className="muted-box">Loading transactions...</div> : <PaymentAccountLedger entries={paymentAccountHistory} account={selectedPaymentAccount} money={signedMoney} documentTypeLabel={documentTypeLabel} canDelete={canDeleteCashflow} deleting={deletingCashflowDocument} onDelete={deleteCashflowMovement} onView={(documentId) => { setSelectedPaymentAccount(null); setPreviewDocumentId(documentId); }} />}
+            <div className="payment-account-history-footer"><small className="muted-text">{paymentAccountHistory.length} transactions shown. {category === 'credit' ? 'Credit activity' : 'Balances'} include all earlier transactions.</small>{paymentAccountHasMore && <button type="button" className="secondary-button" disabled={paymentAccountHistoryLoading || paymentAccountLoadingMore || Boolean(deletingCashflowDocument)} onClick={() => loadPaymentAccountHistory(selectedAccountId, true)}>{paymentAccountLoadingMore ? 'Loading…' : 'Load older transactions'}</button>}</div>
           </div>
         </div>;
       })()}

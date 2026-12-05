@@ -3652,7 +3652,7 @@ body.pos-resizing {
 .cash-account-card > span { font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; }
 .cash-account-card > strong { font-size: 15px; }
 .cash-account-card > em { font-style: normal; font-size: 21px; font-weight: 900; overflow-wrap: anywhere; }
-.payment-account-history-modal { width: min(980px, calc(100vw - 28px)); max-height: min(820px, calc(100dvh - 28px)); overflow: auto; }
+.payment-account-history-modal { width: min(1120px, calc(100vw - 28px)); max-height: min(820px, calc(100dvh - 28px)); overflow: auto; }
 .payment-account-history-modal .section-title-row h3 { margin: 4px 0; }
 .payment-account-history-modal .section-title-row p { max-width: 720px; margin: 0; color: var(--muted); }
 .payment-account-category { color: var(--muted); font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: .05em; }
@@ -3665,8 +3665,13 @@ body.pos-resizing {
 .payment-account-history-summary.credit { border-left-color: #c6a85b; }
 .payment-account-history-summary > span, .payment-account-history-summary > small { color: var(--muted); }
 .payment-account-history-summary > strong { font-size: 24px; }
-.payment-account-history-table { max-height: min(480px, 55dvh); border: 1px solid var(--line-soft); }
-.payment-account-history-table table { min-width: 780px; }
+.payment-account-history-table { max-height: min(480px, 55dvh); border: 1px solid var(--line-soft); color-scheme: dark; scrollbar-width: thin; scrollbar-color: var(--line) var(--panel); }
+.payment-account-history-table table { min-width: 1020px; }
+.cashflow-row-actions { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.cashflow-ledger-amount, .cashflow-ledger-balance { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.cashflow-ledger-balance { background: rgba(40, 169, 230, .045); }
+.payment-account-history-table .cashflow-month-divider th { position: static; padding: 12px 14px; border-top: 4px solid var(--bg); border-bottom: 1px solid var(--line); background: #171b1e; color: #9bcee5; text-align: left; font-size: 13px; letter-spacing: .035em; }
+.payment-account-history-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
 .cash-transfer-modal { width: min(760px, calc(100vw - 32px)); }
 .cash-transfer-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .cash-transfer-grid label { display: grid; gap: 5px; }
