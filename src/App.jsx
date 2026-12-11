@@ -6,7 +6,7 @@ import PosSaveDialog from './components/PosSaveDialog';
 import CustomerPicker from './components/CustomerPicker';
 import PaymentAccountLedger from './components/PaymentAccountLedger';
 import { createLatestRequest } from './lib/catalogSearch';
-import { isManualCashflowDocument } from './lib/cashflowLedger';
+import { buildPeriodCashflowLedger, isManualCashflowDocument } from './lib/cashflowLedger';
 import { supabase } from './lib/supabaseClient';
 import { createPartyTransactionHistoryPdf } from './lib/partyTransactionHistoryPdf';
 import { BALANCE_APPLIED_KEY, UNPAID_BALANCE_KEY, buildPaymentAllocationRows, signedPaymentAmount } from './lib/reportPaymentAllocation';
@@ -11296,6 +11296,7 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
         .from('cashflow_entries')
         .select('id, document_id, entry_type, account_name, amount, description, created_at, payment_method_id, payment_methods(name, affects_cashflow, is_paid_method, account_kind), documents(id, document_no, document_type, status, total_amount, paid_amount, notes)')
         .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
         .range(offset, offset + pageSize - 1);
       if (range.start) query = query.gte('created_at', range.start.toISOString());
       if (range.end) query = query.lt('created_at', range.end.toISOString());
@@ -11508,7 +11509,8 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
     }
   }
 
-  const filteredEntries = entries.filter((entry) => {
+  const periodLedger = useMemo(() => buildPeriodCashflowLedger(entries, filters.paymentMethodId), [entries, filters.paymentMethodId]);
+  const filteredEntries = periodLedger.filter((entry) => {
     if (entry.entry_type !== 'non_cash' && entry.payment_methods?.affects_cashflow === false) return false;
     const docType = entry.documents?.document_type || '';
     const text = `${entry.description || ''} ${entry.account_name || ''} ${entry.payment_methods?.name || ''} ${entry.documents?.document_no || ''} ${docType}`.toLowerCase();
@@ -11604,7 +11606,7 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
       </div>
 
       <div className="cashflow-transactions-heading">
-        <div><span>Selected period</span><h3>{rangeLabel} documents and movements</h3><p>The totals above always show the complete selected date range. Use these filters only to narrow the records below.</p></div>
+        <div><span>Selected period</span><h3>{rangeLabel} documents and movements</h3><p>Totals above cover the full date range. Period balance starts at {money(0)} for the range and selected payment/account. Search and type filters only hide rows. Latest entries appear first.</p></div>
         <strong>{filteredEntries.length} {filteredEntries.length === 1 ? 'entry' : 'entries'}</strong>
       </div>
 
@@ -11637,19 +11639,19 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
       <div className="panel-card table-wrap cashflow-table-card">
         <table>
           <thead>
-            <tr><th>Date</th><th>Direction</th><th>Account</th><th>Payment</th><th>Document</th><th>Document type</th><th>Description</th><th>Amount</th><th></th></tr>
+            <tr><th>Date</th><th>Direction</th><th>Payment / account</th><th>Document</th><th>Document type</th><th>Description</th><th>Amount</th><th title="Cash in minus cash out from zero for this date range and selected payment/account, including transfers. Credit entries do not change this balance.">Period balance</th><th></th></tr>
           </thead>
           <tbody>
             {filteredEntries.map((entry) => (
               <tr key={entry.id} className={entry.document_id ? 'clickable-row' : ''} onClick={() => entry.document_id && setPreviewDocumentId(entry.document_id)}>
                 <td>{fmtDate(entry.created_at)}</td>
                 <td><span className={`cash-direction-pill ${entry.entry_type}`}>{entry.entry_type === 'non_cash' ? 'Credit / account' : entry.entry_type.replace('_', ' ')}</span></td>
-                <td>{entry.account_name}</td>
-                <td>{entry.payment_methods?.name || '-'}</td>
+                <td>{entry.payment_methods?.name || entry.account_name || '-'}</td>
                 <td>{entry.document_id ? <button className="document-link-button" onClick={(event) => { event.stopPropagation(); setPreviewDocumentId(entry.document_id); }}>{entry.documents?.document_no || 'View document'}</button> : '-'}</td>
                 <td>{documentTypeLabel(entry.documents?.document_type)}</td>
                 <td className="description-cell">{entry.description || '-'}</td>
                 <td className={entry.entry_type === 'cash_out' ? 'negative-balance' : entry.entry_type === 'cash_in' ? 'positive-balance' : ''}><strong>{entry.entry_type === 'cash_out' ? '-' : entry.entry_type === 'cash_in' ? '+' : ''}{money(entry.amount)}</strong></td>
+                <td className={`cashflow-ledger-balance ${entry.period_balance_after < 0 ? 'negative-balance' : ''}`}><strong>{signedMoney(entry.period_balance_after)}</strong></td>
                 <td><div className="cashflow-row-actions" onClick={(event) => event.stopPropagation()}><button className="small-button" disabled={!entry.document_id || Boolean(deletingCashflowDocument)} onClick={() => { if (entry.document_id) setPreviewDocumentId(entry.document_id); }}>View</button>{canDeleteCashflow && entry.document_id && isManualCashflowDocument(entry.documents) && <button type="button" className="small-button danger" disabled={Boolean(deletingCashflowDocument)} onClick={() => deleteCashflowMovement(entry)}>{deletingCashflowDocument === entry.document_id ? 'Deleting…' : 'Delete'}</button>}</div></td>
               </tr>
             ))}
@@ -11690,7 +11692,7 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
             <div className="section-title-row"><div><span className={`payment-account-category ${category}`}>{categoryLabel}</span><h3>{selectedPaymentAccount.payment_method_name}</h3><p>{selectedPaymentAccount.affects_cashflow === false ? 'These movements update this account balance but are excluded from Cash In, Cash Out, Net and the daily register.' : 'All-time payment-account movements. The newest transactions are shown first.'}</p></div><button type="button" className="secondary-button" onClick={() => setSelectedPaymentAccount(null)}>Close</button></div>
             <div className={`payment-account-history-summary ${category}`}><span>{category === 'credit' ? 'Recorded credit activity' : 'Current balance'}</span><strong className={numberValue(displayedAmount) < 0 ? 'negative-balance' : ''}>{signedMoney(displayedAmount)}</strong><small>{numberValue(selectedPaymentAccount.usage_count)} recorded use{numberValue(selectedPaymentAccount.usage_count) === 1 ? '' : 's'}{selectedPaymentAccount.is_active ? '' : ' · Inactive payment type'}</small></div>
             {paymentAccountHistoryError && <div className="error-box">{paymentAccountHistoryError}</div>}
-            {paymentAccountHistoryLoading ? <div className="muted-box">Loading transactions...</div> : <PaymentAccountLedger entries={paymentAccountHistory} account={selectedPaymentAccount} money={signedMoney} documentTypeLabel={documentTypeLabel} canDelete={canDeleteCashflow} deleting={deletingCashflowDocument} onDelete={deleteCashflowMovement} onView={(documentId) => { setSelectedPaymentAccount(null); setPreviewDocumentId(documentId); }} />}
+            {paymentAccountHistoryLoading ? <div className="muted-box">Loading transactions...</div> : <PaymentAccountLedger entries={paymentAccountHistory} account={selectedPaymentAccount} money={signedMoney} documentTypeLabel={documentTypeLabel} canDelete={canDeleteCashflow} deleting={deletingCashflowDocument} onDelete={deleteCashflowMovement} onView={setPreviewDocumentId} />}
             <div className="payment-account-history-footer"><small className="muted-text">{paymentAccountHistory.length} transactions shown. {category === 'credit' ? 'Credit activity' : 'Balances'} include all earlier transactions.</small>{paymentAccountHasMore && <button type="button" className="secondary-button" disabled={paymentAccountHistoryLoading || paymentAccountLoadingMore || Boolean(deletingCashflowDocument)} onClick={() => loadPaymentAccountHistory(selectedAccountId, true)}>{paymentAccountLoadingMore ? 'Loading…' : 'Load older transactions'}</button>}</div>
           </div>
         </div>;
