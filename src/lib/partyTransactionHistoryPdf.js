@@ -1,3 +1,5 @@
+import { BUSINESS_TIME_ZONE, businessNow } from './businessClock';
+
 const DOCUMENT_LABELS = {
   invoice: 'Sales Invoice',
   unconfirmed_sale: 'Sales Invoice',
@@ -30,7 +32,7 @@ function formatDate(value) {
   if (!value) return '-';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
-  return date.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  return date.toLocaleDateString('en-GB', { timeZone: BUSINESS_TIME_ZONE, day: '2-digit', month: 'short', year: 'numeric' });
 }
 
 function safeFilename(value) {
@@ -182,7 +184,7 @@ export async function createPartyTransactionHistoryPdf(party, transactions = [],
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(6.5);
     pdf.setTextColor(100, 112, 120);
-    pdf.text(`Generated ${new Date().toLocaleString('en-LK')}`, margin, pageHeight - 6);
+    pdf.text(`Generated ${businessNow().toLocaleString('en-LK', { timeZone: BUSINESS_TIME_ZONE })}`, margin, pageHeight - 6);
     pdf.text(`${companySettings.shop_name || 'Computer Shop'} - Page ${page} of ${pageCount}`, pageWidth - margin, pageHeight - 6, { align: 'right' });
   }
 

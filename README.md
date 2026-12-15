@@ -1,5 +1,7 @@
 # Computer Shop POS - v12 Collapsible Trees + Live Search
 
+For a current project overview, setup, business rules, migration map, testing and continuation context, read [AI_HANDOVER.md](AI_HANDOVER.md). This README's opening v12 heading is historical; later sections cover newer changes.
+
 Replace these files in your current project:
 
 - `src/App.jsx`
@@ -146,7 +148,11 @@ Click a Cashflow payment-account card to see **Balance after** each transaction 
 
 The main Cashflow table uses a single **Payment / account** column and a **Period balance** starting at zero for the selected date range and payment/account. It includes transfers, excludes credit from the cash balance, and calculates balances before search/direction/document filters hide rows. Newest transactions remain first. In a payment account's history, **View** opens a document above the history; closing the document preserves the history's loaded rows and scroll position. These changes require only a frontend deployment.
 
+Run `supabase/sql/092_server_business_time.sql` after migration 091, then deploy the frontend and reload POS on each device. Before POS opens, a read-only Supabase clock supplies the shop time; automatic document/cheque dates, generated timestamps and current-date report filters use that clock in **Asia/Colombo**. The clock advances using a monotonic timer, so changing the PC's date cannot change new bills, and refreshes every five minutes, on returning to the tab and when connectivity returns. The initial check must succeed; the app offers Retry rather than using an unchecked device date. The public clock response contains no staff or business data and uses an isolated client independent of stored login tokens. Document-number years and the existing invoice future-date check also use Sri Lanka time. Existing documents and deliberately selected dates are not automatically changed. This does not change Windows time or fix the separate JWT/session-recovery issue. No Edge Function deployment is needed.
+
 The optional v91 backend integration checks run against a disposable local PostgreSQL engine: `npm install --prefix tmp/cashflow-sql-check --no-save --package-lock=false @electric-sql/pglite`, then `node --test tests/cashflowSql.integration.mjs`. They never connect to Supabase.
+
+The same temporary engine can run `node --test tests/serverBusinessTimeSql.integration.mjs` for migration 092. Ordinary clock/date tests run with `node --test tests/*.test.mjs`.
 
 The reset requires the exact phrase `RESET SHOP DATA` and creates a manual safety backup before it clears products, stock, customers, suppliers, documents, cashflow, warranties, online orders, accounting activity and saved assistant conversations. It preserves staff/admin accounts, PINs, trusted devices, permissions, company/application/printing settings, payment methods, online-store settings and assistant supplier knowledge. At least one active administrator must remain.
 

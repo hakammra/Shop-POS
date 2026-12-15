@@ -5,6 +5,8 @@ import SavingOverlay from './components/SavingOverlay';
 import PosSaveDialog from './components/PosSaveDialog';
 import CustomerPicker from './components/CustomerPicker';
 import PaymentAccountLedger from './components/PaymentAccountLedger';
+import ServerTimeGate from './components/ServerTimeGate';
+import { BUSINESS_TIME_ZONE, businessNow, businessDateInput, businessCalendarDate, businessDayStart, nextBusinessDayStart, todayInputDate } from './lib/businessClock';
 import { createLatestRequest } from './lib/catalogSearch';
 import { buildPeriodCashflowLedger, isManualCashflowDocument } from './lib/cashflowLedger';
 import { supabase } from './lib/supabaseClient';
@@ -444,7 +446,7 @@ async function fetchAppSettings() {
 
 function fmtDate(value) {
   if (!value) return '-';
-  return new Date(value).toLocaleDateString('en-LK');
+  return new Date(value).toLocaleDateString('en-LK', { timeZone: BUSINESS_TIME_ZONE });
 }
 
 function escapeLabelHtml(value) {
@@ -631,7 +633,7 @@ export default function App() {
   if (pathname === '/store' || pathname.startsWith('/store/')) {
     return <Storefront adminMode={pathname === '/store/admin' || pathname.startsWith('/store/admin/')} />;
   }
-  return <PosApplication />;
+  return <ServerTimeGate><PosApplication /></ServerTimeGate>;
 }
 
 function PosApplication() {
@@ -770,7 +772,7 @@ function PosApplication() {
           detail: {
             table,
             eventType: payload.eventType,
-            committedAt: payload.commit_timestamp || new Date().toISOString()
+            committedAt: payload.commit_timestamp || businessNow().toISOString()
           }
         }));
       });
@@ -1740,7 +1742,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
         editInvoiceId: isInvoiceEdit ? quote.sourceDocumentId || '' : '',
         editInvoiceOriginalCustomerId: isInvoiceEdit ? quote.customerId || '' : '',
         editInvoiceOutstandingDelta: isInvoiceEdit ? Number(quote.originalOutstandingDelta || 0) : 0,
-        editInvoiceDocumentDate: isInvoiceEdit ? String(quote.documentDate || '').slice(0, 10) || todayInputDate() : '',
+        editInvoiceDocumentDate: isInvoiceEdit ? businessDateInput(quote.documentDate || '') || todayInputDate() : '',
         documentNo: isUnconfirmedEdit || isInvoiceEdit ? quote.sourceDocumentNo || '' : '',
         unconfirmedMode: isUnconfirmedEdit
       };
@@ -3038,7 +3040,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       total_amount: total,
       paid_amount: Math.min(Math.max(total, 0), paidIn),
       balance_amount: Math.max(resultingOutstanding, 0),
-      document_date: isEditingInvoice ? activeBill.editInvoiceDocumentDate || todayInputDate() : new Date().toISOString(),
+      document_date: isEditingInvoice ? activeBill.editInvoiceDocumentDate || todayInputDate() : businessNow().toISOString(),
       notes: activeBill.notes || '',
       payment_method_name: linesForSave.map((line) => line.paymentMethodName).filter(Boolean).join(' + '),
       customer_credit_applied: numberValue(data?.balance_applied, saveTarget.balanceUsed),
@@ -3603,7 +3605,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
 
 
 function Dashboard({ onNavigate, canViewOnlineOrders = false } = {}) {
-  const today = new Date();
+  const today = businessCalendarDate();
   const localDate = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
   const [rangePreset, setRangePreset] = useState('today');
   const [customStart, setCustomStart] = useState(localDate(new Date(today.getFullYear(), today.getMonth(), 1)));
@@ -3612,7 +3614,7 @@ function Dashboard({ onNavigate, canViewOnlineOrders = false } = {}) {
   const [error, setError] = useState('');
 
   const selectedRange = useMemo(() => {
-    const now = new Date(); const year = now.getFullYear(); const month = now.getMonth();
+    const now = businessCalendarDate(); const year = now.getFullYear(); const month = now.getMonth();
     if (rangePreset === 'today') return { start: localDate(now), end: localDate(now), label: 'Today' };
     if (rangePreset === 'yesterday') { const date = new Date(year, month, now.getDate() - 1); return { start: localDate(date), end: localDate(date), label: 'Yesterday' }; }
     if (rangePreset === 'this_month') return { start: localDate(new Date(year, month, 1)), end: localDate(now), label: 'This Month' };
@@ -3628,15 +3630,15 @@ function Dashboard({ onNavigate, canViewOnlineOrders = false } = {}) {
 
   async function loadStats() {
     setError('');
-    const fromIso = selectedRange.start ? `${selectedRange.start}T00:00:00` : '';
-    const toIso = selectedRange.end ? `${selectedRange.end}T23:59:59.999` : '';
+    const fromIso = selectedRange.start ? businessDayStart(selectedRange.start).toISOString() : '';
+    const toIso = selectedRange.end ? nextBusinessDayStart(selectedRange.end).toISOString() : '';
     let cashQuery = supabase.from('cashflow_entries').select('entry_type, amount, payment_methods(affects_cashflow), documents(document_type)');
     let rangeDocsQuery = supabase.from('documents').select('id, document_no, document_type, total_amount, status, document_date, created_at').in('document_type', ['invoice', 'refund', 'purchase', 'stock_in_transit']).neq('status', 'cancelled');
     let chequeQuery = supabase.from('cheque_payments').select('id, status, amount, cheque_date').in('status', ['received', 'issued', 'deposited']);
     if (fromIso) cashQuery = cashQuery.gte('created_at', fromIso);
-    if (toIso) cashQuery = cashQuery.lte('created_at', toIso);
-    if (selectedRange.start) rangeDocsQuery = rangeDocsQuery.gte('document_date', selectedRange.start);
-    if (selectedRange.end) rangeDocsQuery = rangeDocsQuery.lte('document_date', selectedRange.end);
+    if (toIso) cashQuery = cashQuery.lt('created_at', toIso);
+    if (fromIso) rangeDocsQuery = rangeDocsQuery.gte('document_date', fromIso);
+    if (toIso) rangeDocsQuery = rangeDocsQuery.lt('document_date', toIso);
     if (selectedRange.start) chequeQuery = chequeQuery.gte('cheque_date', selectedRange.start);
     if (selectedRange.end) chequeQuery = chequeQuery.lte('cheque_date', selectedRange.end);
 
@@ -3865,8 +3867,8 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
       const cleanNumber = filters.number.replace(/[,%()]/g, ' ').trim();
       query = query.or(`document_no.ilike.%${cleanNumber}%,job_no.ilike.%${cleanNumber}%`);
     }
-    if (filters.periodFrom) query = query.gte('document_date', `${filters.periodFrom}T00:00:00`);
-    if (filters.periodTo) query = query.lte('document_date', `${filters.periodTo}T23:59:59`);
+    if (filters.periodFrom) query = query.gte('document_date', businessDayStart(filters.periodFrom).toISOString());
+    if (filters.periodTo) query = query.lt('document_date', nextBusinessDayStart(filters.periodTo).toISOString());
 
     const { data, error: docError } = await query;
     if (docError) {
@@ -3967,7 +3969,7 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
       setFilters((current) => ({ ...current, datePreset }));
       return;
     }
-    const now = new Date();
+    const now = businessCalendarDate();
     let periodFrom = '';
     let periodTo = '';
     if (datePreset === 'today') periodFrom = periodTo = localDateInput(now);
@@ -5070,7 +5072,7 @@ function DocumentHeaderEditor({ document, onClose, onSaved, embedded = false }) 
   const [form, setForm] = useState({
     document_no: document.document_no || '',
     external_document_no: document.external_document_no || '',
-    document_date: (document.document_date || document.created_at || '').slice(0, 10) || todayInputDate(),
+    document_date: businessDateInput(document.document_date || document.created_at || '') || todayInputDate(),
     supplier_id: document.supplier_id || '',
     payment_method_id: document.payment_method_id || '',
     shipping_method: document.shipping_method || '',
@@ -5190,10 +5192,6 @@ function documentPrefix(type) {
   return '999';
 }
 
-function todayInputDate() {
-  return new Date().toISOString().slice(0, 10);
-}
-
 function selectAllText(event) {
   event.target.select();
 }
@@ -5262,7 +5260,7 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
 
   const [documentNo, setDocumentNo] = useState((isDraftForSameType ? savedDraft?.documentNo : '') || document?.document_no || '');
   const [externalNo, setExternalNo] = useState((isDraftForSameType ? savedDraft?.externalNo : '') || document?.external_document_no || '');
-  const [documentDate, setDocumentDate] = useState((isDraftForSameType ? savedDraft?.documentDate : '') || (document?.document_date || document?.created_at || '').slice(0, 10) || todayInputDate());
+  const [documentDate, setDocumentDate] = useState((isDraftForSameType ? savedDraft?.documentDate : '') || businessDateInput(document?.document_date || document?.created_at || '') || todayInputDate());
   const [shippingMethod, setShippingMethod] = useState((isDraftForSameType ? savedDraft?.shippingMethod : '') || document?.shipping_method || (isTransit ? 'Air Cargo' : 'Local'));
   const [expectedArrivalDate, setExpectedArrivalDate] = useState((isDraftForSameType ? savedDraft?.expectedArrivalDate : '') || document?.expected_arrival_date || '');
   const [notes, setNotes] = useState((isDraftForSameType ? savedDraft?.notes : '') || document?.notes || '');
@@ -6070,7 +6068,7 @@ function JobDocumentForm({ document = null, tabId = '', onClose, onSaved, onNumb
   const [customerMenuOpen, setCustomerMenuOpen] = useState(false);
   const [showQuickCustomer, setShowQuickCustomer] = useState(false);
   const [jobNo, setJobNo] = useState(savedDraft?.jobNo || document?.job_no || '');
-  const [documentDate, setDocumentDate] = useState(savedDraft?.documentDate || (document?.document_date || '').slice(0, 10) || todayInputDate());
+  const [documentDate, setDocumentDate] = useState(savedDraft?.documentDate || businessDateInput(document?.document_date || '') || todayInputDate());
   const [deviceType, setDeviceType] = useState(savedDraft?.deviceType || document?.device_type || 'Laptop');
   const [deviceSpecs, setDeviceSpecs] = useState(savedDraft?.deviceSpecs || document?.device_specs || '');
   const [problem, setProblem] = useState(savedDraft?.problem || document?.job_problem || '');
@@ -6133,7 +6131,7 @@ function JobDocumentForm({ document = null, tabId = '', onClose, onSaved, onNumb
       let data;
       let saveError;
       if (isEditing) {
-        const now = new Date().toISOString();
+        const now = businessNow().toISOString();
         const result = await supabase.from('documents').update({
           customer_id: customerId,
           document_date: documentDate,
@@ -6466,7 +6464,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
 
   const [documentNo, setDocumentNo] = useState((isDraftForQuote ? savedDraft?.documentNo : '') || document?.document_no || '');
   const [externalNo, setExternalNo] = useState((isDraftForQuote ? savedDraft?.externalNo : '') || document?.external_document_no || '');
-  const [documentDate, setDocumentDate] = useState((isDraftForQuote ? savedDraft?.documentDate : '') || (document?.document_date || document?.created_at || '').slice(0, 10) || todayInputDate());
+  const [documentDate, setDocumentDate] = useState((isDraftForQuote ? savedDraft?.documentDate : '') || businessDateInput(document?.document_date || document?.created_at || '') || todayInputDate());
   const [customerId, setCustomerId] = useState((isDraftForQuote ? savedDraft?.customerId : '') || document?.customer_id || '');
   const [customerSearch, setCustomerSearch] = useState((isDraftForQuote ? savedDraft?.customerSearch : '') || document?.party_name || '');
   const [customerMenuOpen, setCustomerMenuOpen] = useState(false);
@@ -7074,7 +7072,7 @@ function cashflowReportRangeLabel(filters = {}) {
 
 function cashflowReportFilename(filters = {}) {
   const range = cashflowDateRange(filters.datePreset, filters.dateFrom, filters.dateTo);
-  const datePart = (value) => value ? localDateInput(value) : '';
+  const datePart = (value) => value ? businessDateInput(value) : '';
   const inclusiveEnd = range.end ? new Date(range.end.getTime() - 1) : null;
   if (range.start || inclusiveEnd) return safePdfFilename(`Cashflow_${datePart(range.start) || 'Start'}_${datePart(inclusiveEnd) || 'Today'}`);
   return 'Cashflow_All_Time';
@@ -7158,7 +7156,7 @@ async function createCashflowReportPdf(entries = [], filters = {}, companySettin
     const account = entry.payment_methods?.name || entry.account_name || '-';
     const amountPrefix = entry.entry_type === 'cash_out' ? '-' : entry.entry_type === 'cash_in' ? '+' : '';
     return [
-      new Date(entry.created_at).toLocaleString('en-LK', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }),
+      new Date(entry.created_at).toLocaleString('en-LK', { timeZone: BUSINESS_TIME_ZONE, day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }),
       type,
       account,
       entry.documents?.document_no || '-',
@@ -7196,7 +7194,7 @@ async function createCashflowReportPdf(entries = [], filters = {}, companySettin
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(5.5);
     pdf.setTextColor(100, 112, 120);
-    pdf.text(`Generated ${new Date().toLocaleString('en-LK')}`, margin, pageHeight - 4.5);
+    pdf.text(`Generated ${businessNow().toLocaleString('en-LK', { timeZone: BUSINESS_TIME_ZONE })}`, margin, pageHeight - 4.5);
     pdf.text(`Page ${page} of ${pageCount}`, pageWidth - margin, pageHeight - 4.5, { align: 'right' });
   }
   if (options.output === 'blob') return pdf.output('blob');
@@ -7295,7 +7293,7 @@ async function createJobDocumentPdf(document, companySettings = DEFAULT_COMPANY_
   const headerBottom = margin + 20;
   pdf.line(margin, headerBottom, width - margin, headerBottom);
 
-  const receivedDate = new Date(document.document_date || document.created_at || Date.now());
+  const receivedDate = new Date(document.document_date || document.created_at || businessNow());
   const estimate = new Date(receivedDate);
   estimate.setDate(estimate.getDate() + Math.max(numberValue(document.estimated_days), 0));
   const metaY = headerBottom + 4;
@@ -7559,10 +7557,10 @@ async function shareAccountingDocumentOnWhatsApp(document, items = [], flows = [
 }
 
 function whatsappDateTime(value) {
-  const parsed = value ? new Date(value) : new Date();
+  const parsed = value ? new Date(value) : businessNow();
   if (Number.isNaN(parsed.getTime())) return fmtDate(value);
   return parsed.toLocaleString('en-LK', {
-    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
+    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: BUSINESS_TIME_ZONE
   });
 }
 
@@ -7946,7 +7944,7 @@ function CodOrderForm({ document = null, tabId = '', onClose, onSaved, onNumberR
   const useDraft = savedDraft?.documentType === 'cod_order' && (!isEditing || savedDraft.editDocumentId === document?.id);
   const initial = useDraft ? savedDraft : {};
   const [documentNo, setDocumentNo] = useState(initial.documentNo || document?.document_no || '');
-  const [documentDate, setDocumentDate] = useState(initial.documentDate || (document?.document_date || document?.created_at || '').slice(0, 10) || todayInputDate());
+  const [documentDate, setDocumentDate] = useState(initial.documentDate || businessDateInput(document?.document_date || document?.created_at || '') || todayInputDate());
   const [orderSource, setOrderSource] = useState(initial.orderSource || document?.order_source || 'WhatsApp');
   const [paymentMode, setPaymentMode] = useState(initial.paymentMode || document?.delivery_payment_mode || 'cod');
   const [paymentMethods, setPaymentMethods] = useState([]);
@@ -8829,7 +8827,7 @@ function AssembliesManager() {
 
   async function toggleAssembly(assembly) {
     const nextActive = !assembly.is_active;
-    const { error: updateError } = await supabase.from('product_assemblies').update({ is_active: nextActive, updated_at: new Date().toISOString() }).eq('id', assembly.id);
+    const { error: updateError } = await supabase.from('product_assemblies').update({ is_active: nextActive, updated_at: businessNow().toISOString() }).eq('id', assembly.id);
     if (updateError) setError(updateError.message); else { setMessage(`${assembly.name} is now ${nextActive ? 'active' : 'inactive'}.`); await loadAssemblies(); }
   }
 
@@ -9991,7 +9989,7 @@ function StockPage({ onOpenDocuments }) {
   const [movementBusy, setMovementBusy] = useState(false);
   const [movementError, setMovementError] = useState('');
   const [movementPreset, setMovementPreset] = useState('month');
-  const [movementFrom, setMovementFrom] = useState(() => localDateInput(new Date(new Date().getFullYear(), new Date().getMonth(), 1)));
+  const [movementFrom, setMovementFrom] = useState(() => { const now = businessCalendarDate(); return localDateInput(new Date(now.getFullYear(), now.getMonth(), 1)); });
   const [movementTo, setMovementTo] = useState(todayInputDate());
 
   useEffect(() => { loadCategories(); }, []);
@@ -10438,7 +10436,7 @@ function DocumentPreviewModal({ documentId, onClose }) {
 }
 
 function cashflowDateRange(preset, customFrom = '', customTo = '') {
-  const now = new Date();
+  const now = businessCalendarDate();
   let start = null;
   let end = null;
   if (preset === 'today') {
@@ -10458,7 +10456,10 @@ function cashflowDateRange(preset, customFrom = '', customTo = '') {
     if (customFrom) start = new Date(`${customFrom}T00:00:00`);
     if (customTo) { end = new Date(`${customTo}T00:00:00`); end.setDate(end.getDate() + 1); }
   }
-  return { start, end };
+  return {
+    start: start ? businessDayStart(localDateInput(start)) : null,
+    end: end ? businessDayStart(localDateInput(end)) : null
+  };
 }
 
 function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCustomerTargetHandled } = {}) {
@@ -10906,7 +10907,7 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
       amount: paymentAmount,
       direction: automaticPaymentDirection,
       paymentMethodName: selectedPartyPaymentMethod?.name || '',
-      savedAt: new Date().toISOString()
+      savedAt: businessNow().toISOString()
     };
     const { data, error: payError } = await supabase.rpc('save_party_payment_v56', {
       p_profile_id: selectedId,
@@ -11823,7 +11824,7 @@ function WarrantyPage() {
   const openClaims = claims.filter((row) => openStatuses.has(row.status)).length;
   const expiringSoon = records.filter((row) => {
     if (row.display_status !== 'active') return false;
-    const days = (new Date(`${row.warranty_end}T00:00:00`) - new Date()) / 86400000;
+    const days = (businessDayStart(row.warranty_end) - businessNow()) / 86400000;
     return days >= 0 && days <= 30;
   }).length;
 
@@ -11857,7 +11858,7 @@ function WarrantyPage() {
 
   function selectRegisterItem(item, invoice = registerInvoice) {
     const product = products.find((row) => row.id === item.product_id);
-    setRegisterForm({ itemId: item.id, serialNumber: '', warrantyMonths: numberValue(product?.warranty_months), warrantyStart: String(invoice?.document_date || todayInputDate()).slice(0, 10), notes: '' });
+    setRegisterForm({ itemId: item.id, serialNumber: '', warrantyMonths: numberValue(product?.warranty_months), warrantyStart: businessDateInput(invoice?.document_date || '') || todayInputDate(), notes: '' });
   }
 
   async function registerWarranty(event) {
@@ -11966,7 +11967,7 @@ function WarrantyPage() {
 }
 
 function reportPeriodRange(preset, customFrom, customTo) {
-  const now = new Date();
+  const now = businessCalendarDate();
   if (preset === 'last_month') {
     return {
       from: localDateInput(new Date(now.getFullYear(), now.getMonth() - 1, 1)),
@@ -11985,9 +11986,8 @@ function reportPeriodRange(preset, customFrom, customTo) {
 }
 
 function reportQueryBounds(period) {
-  const start = new Date(`${period.from}T00:00:00`);
-  const endExclusive = new Date(`${period.to}T00:00:00`);
-  endExclusive.setDate(endExclusive.getDate() + 1);
+  const start = businessDayStart(period.from);
+  const endExclusive = nextBusinessDayStart(period.to);
   return { start: start.toISOString(), endExclusive: endExclusive.toISOString() };
 }
 
@@ -12425,7 +12425,7 @@ function ReportsPage() {
                 </header>
                 {selectedReport.totals?.length > 0 && <div className="report-totals-row">{selectedReport.totals.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>}
                 <ReportResultTable columns={selectedReport.columns} rows={selectedReport.rows} footer={selectedReport.footer} />
-                <footer className="aronium-report-footer"><span>{new Date().toLocaleString('en-LK')}</span><span>Generated by Shop POS</span></footer>
+                <footer className="aronium-report-footer"><span>{businessNow().toLocaleString('en-LK', { timeZone: BUSINESS_TIME_ZONE })}</span><span>Generated by Shop POS</span></footer>
               </div>
             </article>
           </>}
@@ -13545,7 +13545,7 @@ function MyCompanyPage() {
         show_serial_number: !!form.show_serial_number,
         show_warranty: !!form.show_warranty,
         show_payment_movements: !!form.show_payment_movements,
-        updated_at: new Date().toISOString()
+        updated_at: businessNow().toISOString()
       };
       const { data, error: saveError } = await supabase.from('company_settings').upsert(payload).select('*').single();
       if (saveError) throw saveError;

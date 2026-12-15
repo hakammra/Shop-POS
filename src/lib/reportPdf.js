@@ -1,4 +1,5 @@
 import { jsPDF } from 'jspdf';
+import { BUSINESS_TIME_ZONE, businessNow } from './businessClock';
 import { autoTable } from 'jspdf-autotable';
 
 const INK = [28, 40, 49];
@@ -9,7 +10,7 @@ function clean(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim();
 }
 
-export function createReportPdf({ title, company, period, filters = [], totals = [], columns = [], rows = [], footer = [], generatedAt = new Date() }) {
+export function createReportPdf({ title, company, period, filters = [], totals = [], columns = [], rows = [], footer = [], generatedAt = businessNow() }) {
   const landscape = columns.length > 6;
   const pdf = new jsPDF({ orientation: landscape ? 'landscape' : 'portrait', unit: 'mm', format: 'a4' });
   const width = pdf.internal.pageSize.getWidth();
@@ -17,7 +18,7 @@ export function createReportPdf({ title, company, period, filters = [], totals =
   const left = 14;
   const right = 14;
   const contentWidth = width - left - right;
-  const generatedLabel = `Generated ${generatedAt.toLocaleString('en-LK')}`;
+  const generatedLabel = `Generated ${generatedAt.toLocaleString('en-LK', { timeZone: BUSINESS_TIME_ZONE })}`;
 
   const drawPageChrome = () => {
     pdf.setFillColor(...INK);
