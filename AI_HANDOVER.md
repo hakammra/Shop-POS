@@ -4,6 +4,8 @@ Prepared: **12 December 2026**, Asia/Colombo.
 
 Follow-up added **14 December 2026**: server-synchronized shop time, migration 092 and clock regression tests. See section 17; these changes are local pending owner deployment. The original baseline below remains a record of the 12 December checkout.
 
+Follow-up added **16 December 2026**: product search relevance, migration 093 and PostgreSQL search regression checks. See section 18. The migration is prepared locally for the owner to run in Retail Supabase.
+
 This is a portable guide to the existing Retail POS project. Paths below are relative to the repository root unless stated otherwise. Read this document together with the actual source and SQL; it is a dated handover, not proof of the current production deployment.
 
 ## 1. Prompt to give the next AI
@@ -618,6 +620,18 @@ The owner reported bills receiving wrong dates when the shop PC's clock is wrong
 - The latest migration is now 092; the next unused number is 093 in this checkout. Confirm that again before adding a later migration.
 - The earlier shop-PC JWT/login-recovery issue remains separate and unresolved. This change does not repair Windows time or override Supabase authentication validity checks.
 
+## 18. Product search relevance — 16 December 2026
+
+The owner reported that `500w` returned 500GB products before actual 500W products. Migration 090 normalizes `500w` into `500 w`; independent prefix matching lets `w` match `warranty`, and the previous equal scores fall back to item-code order.
+
+- Run only the new `supabase/sql/093_product_search_relevance.sql` in Retail Supabase after 092. No frontend or Edge Function deployment is needed for this change; refresh POS to discard existing search results. Do not rerun migration 090 afterward, because that restores the older search function.
+- The existing `search_catalog_v90` RPC signature is retained. Exact barcode/code matches still lead, then complete name matches, bounded name phrases, whole name words, literal metadata matches, identifier prefixes, name prefixes, other prefixes and typo suggestions. Whole words also receive a higher score than prefixes. Item code and product ID are final tie-breakers, and sorting occurs before the result limit.
+- The `500 w` name phrase matches normalized `500W` and `500 W` names, while `500GB ... warranty` remains a weaker partial match. Suggestions remain available; this task changes ranking rather than removing all partial results.
+- Product/category/brand data, the existing search index, automatic index-maintenance triggers, numeric matching, catalog/category/owner/inventory/active filters, result shape, authenticated access and invoker security are preserved.
+- `tests/catalogSearchSql.integration.mjs` uses the existing optional PGlite installation and its bundled `pg_trgm` extension. It loads the original migration 090, reproduces the owner's ordering failure, applies 093 and checks literal/partial/fuzzy ranking, spacing, word order, strict numbers, exact identifiers, filters, limit ordering, permissions and safe reruns against disposable sample products.
+- Validation: `node --test tests/catalogSearchSql.integration.mjs` passed all 11 reported checks. No frontend source changed, and the migration has not been applied to live Supabase by this session.
+- Latest SQL is now 093; next unused number in this checkout is 094. Re-check before creating another migration.
+
 ## Appendix: Retail SQL filenames at handover
 
 The following index is a filename inventory, **not** a command to execute every script. Inspect dependencies and the installed schema first.
@@ -711,4 +725,5 @@ The following index is a filename inventory, **not** a command to execute every 
 090_intelligent_product_search.sql
 091_cashflow_deletion_and_account_ledger.sql
 092_server_business_time.sql
+093_product_search_relevance.sql
 ```
