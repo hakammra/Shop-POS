@@ -156,12 +156,21 @@ test('catalog search relevance with the real v90 index and pg_trgm', async (t) =
         has_function_privilege('authenticated',p.oid,'EXECUTE') as authenticated
         from pg_proc p where p.proname='search_catalog_v90'`);
       assert.deepEqual(permissions, { prosecdef: false, anon: false, authenticated: true });
+      const [settings] = await query("select proconfig from pg_proc where proname='search_catalog_v90'");
+      assert.ok(settings.proconfig.every((value) => !value.startsWith('pg_trgm.')));
       await db.exec('set role authenticated');
       try { assert.ok(codes(await search('500w')).includes('Z-500W')); }
       finally { await db.exec('reset role'); }
       await query("select set_config('test.user_id','',false)");
       await assert.rejects(search('500w'), /Sign in to search products/);
       await query("select set_config('test.user_id','00000000-0000-0000-0000-000000000099',false)");
+    });
+    await t.test('typo results do not depend on permission to change the session threshold', async () => {
+      const rows = await search('kingstn 256gb');
+      try {
+        await db.exec("set pg_trgm.word_similarity_threshold='0.99'");
+        assert.deepEqual(await search('kingstn 256gb'), rows);
+      } finally { await db.exec('reset pg_trgm.word_similarity_threshold'); }
     });
     await t.test('rerunning the migration preserves results, products and index rows', async () => {
       const rows = await search('500w');

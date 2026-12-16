@@ -6,6 +6,8 @@ Follow-up added **14 December 2026**: server-synchronized shop time, migration 0
 
 Follow-up added **16 December 2026**: product search relevance, migration 093 and PostgreSQL search regression checks. See section 18. The migration is prepared locally for the owner to run in Retail Supabase.
 
+Later follow-up **16 December 2026**: corrected 093 for restricted Supabase parameter permissions and prepared customer/supplier running history balances, migration 094 and read-only balance audits. See section 19. The PC Nation live discrepancy has not yet been resolved; do not represent it as fixed.
+
 This is a portable guide to the existing Retail POS project. Paths below are relative to the repository root unless stated otherwise. Read this document together with the actual source and SQL; it is a dated handover, not proof of the current production deployment.
 
 ## 1. Prompt to give the next AI
@@ -632,6 +634,22 @@ The owner reported that `500w` returned 500GB products before actual 500W produc
 - Validation: `node --test tests/catalogSearchSql.integration.mjs` passed all 11 reported checks. No frontend source changed, and the migration has not been applied to live Supabase by this session.
 - Latest SQL is now 093; next unused number in this checkout is 094. Re-check before creating another migration.
 
+## 19. Party history and balance investigation — 16 December 2026
+
+The owner supplied `C:/Users/abdul/Downloads/PC-8A5109-transaction-history.pdf`, which shows eight documents and LKR 26,250 outstanding. They confirmed invoice 2610000385 totals LKR 9,550, with LKR 5,000 cash and LKR 4,550 credit. Assuming the other completed cash invoices were fully paid and no opening balance, the shown history nets to LKR 17,200; the difference is LKR 9,050. The earlier history/PDF used only the first payment method and full invoice amount. Its current balance came directly from `customers.due_balance - store_credit_balance`, so correcting the table alone cannot prove or repair the live discrepancy.
+
+- The owner also received `permission denied to set parameter pg_trgm.word_similarity_threshold` when running 093. The current 093 removes the function SET clause and replaces the threshold-dependent candidate operator with explicit `word_similarity(seed, search_text) >= 0.3`. Rerun the updated 093; no privilege expansion is needed. The search integration suite now reports 12 passing checks, including independence from session threshold settings.
+- `094_party_history_balances.sql` adds a read-only, authenticated, security-invoker `get_party_history_v94(profile_id, limit, offset)` RPC. It returns exact-profile documents, all recorded payment splits, signed movement, balance after, stored balance, history net, reconciliation difference, total count and a full-history snapshot fingerprint. Window balances and reconciliation cover all history before pagination.
+- Invoice/refund movement is total minus actual cash-in plus actual cash-out. Non-cash Credit is never deducted as money or added twice. Separate payment documents use cash-out minus cash-in. Purchases/trade-ins/reservations/purchase returns use their tracked party delta; cancelled reservation advances stay credited. Consignment owner movements are included even when the buyer is another profile. Drafts, quotations and jobs do not create debt.
+- `src/components/PartyHistoryTable.jsx` replaces Description with Balance after. It shows each payment in green and credit in red, including both parts of a split, and keeps the full document amount separate. Rows stay newest first, with balances calculated chronologically from zero. A mismatch shows a prominent warning explaining that the running history does not reconcile; no unproven opening balance is invented.
+- `src/lib/partyHistory.js` loads exact-profile pages and complete PDFs. `CustomersSuppliersPage` cancels stale profile requests and refreshes from the beginning if pagination sees a changed snapshot. PDF export obtains fresh complete history and refuses mixed snapshots. `partyTransactionHistoryPdf.js` uses the same splits and balances, removes Description, colors each payment line, and prominently includes any discrepancy warning.
+- Deploy: run corrected 093 and new 094 in Retail Supabase, then publish the frontend. No Edge Function change. No financial record is rewritten by either migration.
+- Read-only SQL Editor investigations are in `supabase/diagnostics/pc_nation_balance_audit.sql` (profile/documents/payment detail) and `supabase/diagnostics/party_balance_audit.sql` (all profiles with differences). They need neither the new RPC nor a POS token.
+- Tests use real `apply_customer_outstanding_delta`, base `save_pos_invoice` from 020 and `save_party_payment_v29` functions against disposable PostgreSQL tables. The eight stated transactions produce stored/history LKR 17,200; injecting a separate LKR 9,050 discrepancy leaves stored LKR 26,250 and flags it. Other checks cover existing credit, returns, paid methods excluded from cashflow totals, supplier payments, cancelled reservation advances, consignment owners, more than 300 documents, permissions/RLS and safe read-only reruns. This tests the accounting core; it is not an audit of the live deployment or every checkout wrapper.
+- Validation: the production build passed and the combined ordinary/SQL suites reported 82 passing checks. Local browser sample-data checks confirmed dark desktop/mobile display, payment/credit colors, reconciliation warnings and table document callbacks. Generated sample PDFs were rendered and visually inspected for both matching and mismatching balances. The local samples are not replacements for the owner's real PC Nation statement.
+- **Outstanding:** no connected Supabase access was available. Supabase connection was suggested for read-only diagnosis, and a question about an old/opening LKR 9,050 balance was asked. Until connection or SQL audit results arrive, the cause and breadth of the live discrepancy remain unverified. Do not reset balances, tell the owner the problem is only visual, or certify other customers as unaffected.
+- Latest migration is 094; the next unused number is 095 in this checkout. Preserve the pre-existing untracked `supabase/maintenance/` directory.
+
 ## Appendix: Retail SQL filenames at handover
 
 The following index is a filename inventory, **not** a command to execute every script. Inspect dependencies and the installed schema first.
@@ -726,4 +744,5 @@ The following index is a filename inventory, **not** a command to execute every 
 091_cashflow_deletion_and_account_ledger.sql
 092_server_business_time.sql
 093_product_search_relevance.sql
+094_party_history_balances.sql
 ```

@@ -17,7 +17,6 @@ create or replace function public.search_catalog_v90(
 )
 returns jsonb language plpgsql stable security invoker
 set search_path = public, extensions
-set pg_trgm.word_similarity_threshold = '0.3'
 as $$
 declare
   clean text := public.normalize_product_search_v90(left(coalesce(p_query, ''), 160));
@@ -107,7 +106,8 @@ begin
       and (p_scope <> 'wholesale' or (v.is_wholesale_linked and v.wholesale_link_enabled))
       and (p_scope <> 'consignment' or v.inventory_ownership = 'consignment')
       and (clean = '' or identifiers.prefix_match or (
-        (i.search_text like '%' || seed || '%' or seed <% i.search_text)
+        -- Explicit threshold avoids requiring permission to SET pg_trgm settings.
+        (i.search_text like '%' || seed || '%' or word_similarity(seed, i.search_text) >= 0.3)
         and coalesce(m.all_match, false)
       ))
     order by rank_group, score desc, v.item_code, v.product_id

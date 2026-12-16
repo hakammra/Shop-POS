@@ -1,4 +1,5 @@
 import { BUSINESS_TIME_ZONE, businessNow } from './businessClock';
+import { partyHistoryPaymentLines, partyHistoryType } from './partyHistory';
 
 const DOCUMENT_LABELS = {
   invoice: 'Sales Invoice',
@@ -61,14 +62,18 @@ function profileType(party = {}) {
 
 export async function createPartyTransactionHistoryPdf(party, transactions = [], companySettings = {}, options = {}) {
   if (!party) throw new Error('Select a customer or supplier first.');
+  const history = options.history;
+  if (!history || history.profile_id !== party.id || history.total_count !== transactions.length) {
+    throw new Error('Load the complete, verified transaction history before creating the PDF.');
+  }
   const [{ jsPDF }, { autoTable }] = await Promise.all([import('jspdf'), import('jspdf-autotable')]);
   const currency = companySettings.currency || 'LKR';
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
   const margin = 12;
-  const orderedRows = [...transactions].sort((a, b) => new Date(b.date || b.created_at) - new Date(a.date || a.created_at));
-  const outstanding = numberValue(party.due_balance) - numberValue(party.store_credit_balance);
+  const orderedRows = [...transactions];
+  const outstanding = numberValue(history.recorded_balance);
   const balanceLabel = outstanding > 0.005 ? 'They owe the shop' : outstanding < -0.005 ? 'Shop owes them' : 'Settled';
   const oldestDate = orderedRows.length ? orderedRows[orderedRows.length - 1].date || orderedRows[orderedRows.length - 1].created_at : null;
   const newestDate = orderedRows.length ? orderedRows[0].date || orderedRows[0].created_at : null;
@@ -141,22 +146,42 @@ export async function createPartyTransactionHistoryPdf(party, transactions = [],
   pdf.setFontSize(6.2);
   pdf.text(balanceLabel, balanceX + 3, profileY + 17.5);
 
+  let tableY = profileY + 32;
+  if (!history.reconciled) {
+    pdf.setFillColor(255, 241, 241);
+    pdf.setDrawColor(180, 45, 45);
+    pdf.roundedRect(margin, tableY, pageWidth - margin * 2, 23, 1, 1, 'FD');
+    pdf.setTextColor(160, 32, 32);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(8);
+    pdf.text('BALANCE NEEDS REVIEW', margin + 3, tableY + 5);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7);
+    pdf.text(`Recorded history: ${money(history.history_net, currency)} | Difference from stored balance: ${money(history.difference, currency)}`, margin + 3, tableY + 10);
+    pdf.text('Running balances start at zero and do not reconcile with the stored balance above.', margin + 3, tableY + 15);
+    pdf.text('Check opening balances and missing or changed entries before relying on this statement.', margin + 3, tableY + 19);
+    tableY += 28;
+  }
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(6.7);
+  const paymentBlocks = orderedRows.map((row) => partyHistoryPaymentLines(row).map((line) => ({
+    ...line, lines: pdf.splitTextToSize(`${line.label}: ${money(line.amount, currency)}`, 34.4)
+  })));
   const tableRows = orderedRows.map((row) => {
-    const amount = Math.abs(numberValue(row.total_amount) || numberValue(row.paid_amount));
     return [
       formatDate(row.date || row.document_date || row.created_at),
-      DOCUMENT_LABELS[row.document_type] || row.document_type || '-',
+      partyHistoryType(row) || DOCUMENT_LABELS[row.document_type] || row.document_type || '-',
       row.document_no || '-',
-      row.notes || '-',
-      row.payment_methods?.name || '-',
-      money(amount, currency),
+      '',
+      money(row.amount, currency),
+      `${numberValue(row.balance_after) < 0 ? '-' : ''}${money(Math.abs(numberValue(row.balance_after)), currency)}`,
       row.status || '-'
     ];
   });
   autoTable(pdf, {
-    startY: profileY + 32,
-    head: [['Date', 'Type', 'Document', 'Description', 'Payment', 'Amount', 'Status']],
-    body: tableRows.length ? tableRows : [['-', '-', '-', 'No documents for this profile.', '-', '-', '-']],
+    startY: tableY,
+    head: [['Date', 'Type', 'Document', 'Payment / credit', 'Document amount', 'Balance after', 'Status']],
+    body: tableRows.length ? tableRows : [['-', 'No documents', '-', '-', '-', '-', '-']],
     margin: { top: 14, left: margin, right: margin, bottom: 15 },
     showHead: 'everyPage',
     rowPageBreak: 'avoid',
@@ -166,12 +191,31 @@ export async function createPartyTransactionHistoryPdf(party, transactions = [],
     alternateRowStyles: { fillColor: [248, 250, 251] },
     columnStyles: {
       0: { cellWidth: 21 },
-      1: { cellWidth: 28 },
-      2: { cellWidth: 25 },
-      3: { cellWidth: 'auto' },
-      4: { cellWidth: 24 },
-      5: { cellWidth: 29, halign: 'right', fontStyle: 'bold' },
+      1: { cellWidth: 26 },
+      2: { cellWidth: 24 },
+      3: { cellWidth: 38 },
+      4: { cellWidth: 26, halign: 'right', fontStyle: 'bold' },
+      5: { cellWidth: 32, halign: 'right', fontStyle: 'bold' },
       6: { cellWidth: 19 }
+    },
+    didParseCell(data) {
+      if (data.section !== 'body' || data.column.index !== 3) return;
+      const blocks = paymentBlocks[data.row.index] || [];
+      data.cell.text = [];
+      data.cell.styles.minCellHeight = Math.max(8, blocks.reduce((count, block) => count + block.lines.length, 0) * 2.8 + 3.6);
+    },
+    didDrawCell(data) {
+      if (data.section !== 'body' || data.column.index !== 3) return;
+      const blocks = paymentBlocks[data.row.index] || [];
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(6.7);
+      let y = data.cell.y + 4;
+      for (const block of blocks) {
+        pdf.setTextColor(...(block.tone === 'credit' ? [180, 45, 45] : [24, 120, 65]));
+        pdf.text(block.lines, data.cell.x + 1.8, y, { lineHeightFactor: 1.18 });
+        y += block.lines.length * 2.8;
+      }
+      if (!blocks.length) { pdf.setTextColor(100,112,120); pdf.text('-',data.cell.x+1.8,y); }
     }
   });
 

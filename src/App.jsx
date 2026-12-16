@@ -11,6 +11,8 @@ import { createLatestRequest } from './lib/catalogSearch';
 import { buildPeriodCashflowLedger, isManualCashflowDocument } from './lib/cashflowLedger';
 import { supabase } from './lib/supabaseClient';
 import { createPartyTransactionHistoryPdf } from './lib/partyTransactionHistoryPdf';
+import { fetchPartyHistory, fetchCompletePartyHistory } from './lib/partyHistory';
+import PartyHistoryTable from './components/PartyHistoryTable';
 import { BALANCE_APPLIED_KEY, UNPAID_BALANCE_KEY, buildPaymentAllocationRows, signedPaymentAmount } from './lib/reportPaymentAllocation';
 import { buildBalancePaymentRows } from './lib/balancePaymentReport';
 import { buildProfitMarginSummary } from './lib/profitMarginReport';
@@ -10465,7 +10467,13 @@ function cashflowDateRange(preset, customFrom = '', customTo = '') {
 function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCustomerTargetHandled } = {}) {
   const [rows, setRows] = useState([]);
   const [selectedId, setSelectedId] = useState('');
-  const [transactions, setTransactions] = useState([]);
+  const [partyHistory, setPartyHistory] = useState(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const historyRequests = useRef(createLatestRequest());
+  const historyProfileId = useRef(selectedId);
+  historyProfileId.current = selectedId;
+  const currentHistory = partyHistory?.profile_id === selectedId ? partyHistory : null;
   const [paymentMethods, setPaymentMethods] = useState([]);
   const [companySettings, setCompanySettings] = useState(DEFAULT_COMPANY_SETTINGS);
   const [filter, setFilter] = useState('all');
@@ -10503,7 +10511,8 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
     setLastPaymentShare(null);
     setShowPaymentForm(false);
     if (selectedId) loadTransactions(selectedId);
-    else setTransactions([]);
+    else setPartyHistory(null);
+    return () => historyRequests.current.cancel();
   }, [selectedId]);
   useRealtimeRefresh(['customers', 'suppliers', 'documents', 'document_items', 'cashflow_entries'], () => {
     loadRows();
@@ -10513,7 +10522,8 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
   useRealtimeRefresh(['company_settings'], () => fetchCompanySettings().then(setCompanySettings).catch(() => {}));
 
   const selected = rows.find((row) => row.id === selectedId);
-  const selectedOutstanding = selected ? Number(selected.due_balance || 0) - Number(selected.store_credit_balance || 0) : 0;
+  const selectedOutstanding = currentHistory ? Number(currentHistory.recorded_balance)
+    : selected ? Number(selected.due_balance || 0) - Number(selected.store_credit_balance || 0) : 0;
   const hasOutstandingBalance = Math.abs(selectedOutstanding) > 0.005;
   const automaticPaymentDirection = selectedOutstanding < -0.005 ? 'out' : 'in';
   const balanceState = selectedOutstanding > 0.005 ? 'receivable' : selectedOutstanding < -0.005 ? 'payable' : 'settled';
@@ -10721,47 +10731,25 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
     }
   }
 
-  async function loadTransactions(partyId) {
-    setError('');
-    const { data: supplierMatches, error: supplierMatchError } = await supabase
-      .from('suppliers')
-      .select('id')
-      .eq('party_profile_id', partyId);
-    if (supplierMatchError) {
-      setError(supplierMatchError.message);
-      return;
-    }
-    const supplierIds = (supplierMatches || []).map((supplier) => supplier.id);
-
-    const { data: customerDocs, error: docError } = await supabase
-      .from('documents')
-      .select('id, document_no, document_type, status, total_amount, paid_amount, balance_amount, document_date, created_at, notes, payment_methods(name)')
-      .eq('customer_id', partyId)
-      .order('created_at', { ascending: false })
-      .limit(300);
-    if (docError) {
-      setError(docError.message);
-      return;
-    }
-
-    let supplierDocs = [];
-    if (supplierIds.length) {
-      const { data, error: supplierDocError } = await supabase
-        .from('documents')
-        .select('id, document_no, document_type, status, total_amount, paid_amount, balance_amount, document_date, created_at, notes, payment_methods(name)')
-        .in('supplier_id', supplierIds)
-        .order('created_at', { ascending: false })
-        .limit(300);
-      if (supplierDocError) setError(supplierDocError.message);
-      supplierDocs = data || [];
-    }
-
-    const byId = new Map();
-    [...(customerDocs || []), ...supplierDocs].forEach((doc) => byId.set(doc.id, doc));
-    const docs = Array.from(byId.values());
-    setTransactions(docs
-      .map((doc) => ({ kind: 'document', date: doc.document_date || doc.created_at, ...doc }))
-      .sort((a, b) => new Date(b.date) - new Date(a.date)));
+  async function loadTransactions(partyId, append = false) {
+    const request = historyRequests.current.start();
+    setHistoryLoading(true);
+    setHistoryError('');
+    try {
+      const previous = append && currentHistory?.profile_id === partyId ? currentHistory : null;
+      const data = await fetchPartyHistory(supabase, partyId, { offset: previous?.rows.length || 0, signal: request.signal });
+      if (!request.isCurrent() || historyProfileId.current !== partyId) return;
+      if (previous && previous.snapshot_key !== data.snapshot_key) {
+        await loadTransactions(partyId);
+        return;
+      }
+      setPartyHistory({ ...data, rows: previous ? [...previous.rows, ...data.rows] : data.rows });
+    } catch (failure) {
+      if (request.isCurrent() && historyProfileId.current === partyId) {
+        setPartyHistory(null);
+        setHistoryError(failure.message || 'Could not load this profile’s history.');
+      }
+    } finally { if (request.isCurrent()) setHistoryLoading(false); }
   }
 
   async function saveTransactionHistoryPdf() {
@@ -10770,7 +10758,8 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
     setError('');
     setMessage('');
     try {
-      await createPartyTransactionHistoryPdf(selected, transactions, companySettings, { logoUrl: companyLogoUrl(companySettings) });
+      const history = await fetchCompletePartyHistory(supabase, selected.id);
+      await createPartyTransactionHistoryPdf(history.profile, history.rows, companySettings, { history, logoUrl: companyLogoUrl(companySettings) });
       setMessage(`Transaction history PDF downloaded for ${selected.name}.`);
     } catch (pdfError) {
       setError(pdfError.message || String(pdfError));
@@ -10877,7 +10866,7 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
     const deletedName = data?.name || selected.name;
     setRows((current) => current.filter((row) => row.id !== selected.id));
     setSelectedId('');
-    setTransactions([]);
+    setPartyHistory(null);
     setMessage(`${deletedName} deleted.`);
   }
 
@@ -11015,33 +11004,11 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
           <StatCard label="Profile Code" value={selected.party_code || 'Run migration 052'} />
           <StatCard className={`party-balance-stat ${balanceState}`} label={balanceState === 'receivable' ? 'Outstanding receivable' : balanceState === 'payable' ? 'Outstanding payable' : 'Outstanding balance'} value={money(Math.abs(selectedOutstanding))} />
           <StatCard className={`party-balance-status ${balanceState}`} label="Balance status" value={balanceState === 'receivable' ? 'They owe the shop' : balanceState === 'payable' ? 'Shop owes them' : 'Settled'} />
-          <StatCard label="Documents" value={transactions.length} />
+          <StatCard label="Documents" value={currentHistory?.total_count ?? (historyLoading ? 'Loading…' : '—')} />
         </div>
 
         <div className="party-detail-grid-v17 party-history-only">
-          <div className="panel-card transaction-panel-full">
-            <div className="transaction-panel-heading"><div><h3>Document history</h3><p>Click a row or document number to view, print, or save it as PDF.</p></div><span>{transactions.length} documents</span></div>
-            <div className="table-wrap compact-table">
-              <table>
-                <thead><tr><th>Date</th><th>Type</th><th>Document</th><th>Description</th><th>Payment</th><th>Amount</th><th>Status</th><th></th></tr></thead>
-                <tbody>
-                  {transactions.map((row) => (
-                      <tr key={row.id} className="clickable-row" onClick={() => setPreviewDocumentId(row.id)}>
-                        <td>{fmtDate(row.date)}</td>
-                        <td>{documentTypeLabel(row.document_type)}</td>
-                        <td><button className="document-link-button" onClick={(event) => { event.stopPropagation(); setPreviewDocumentId(row.id); }}>{row.document_no || '-'}</button></td>
-                        <td className="description-cell">{row.notes || '-'}</td>
-                        <td>{row.payment_methods?.name || '-'}</td>
-                        <td><strong>{money(Math.abs(numberValue(row.total_amount) || numberValue(row.paid_amount)))}</strong></td>
-                        <td><span className="status-pill active">{row.status || '-'}</span></td>
-                        <td><button className="small-button" onClick={(event) => { event.stopPropagation(); setPreviewDocumentId(row.id); }}>View</button></td>
-                      </tr>
-                  ))}
-                  {transactions.length === 0 && <EmptyRow colSpan={8} text="No documents for this profile." />}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          <PartyHistoryTable history={currentHistory} loading={historyLoading} error={historyError} onOpenDocument={setPreviewDocumentId} onLoadMore={() => loadTransactions(selectedId, true)} documentTypeLabel={documentTypeLabel} />
         </div>
         {previewDocumentId && <DocumentPreviewModal documentId={previewDocumentId} onClose={() => setPreviewDocumentId('')} />}
         {showThermalLabel && selected.party_code && <ThermalLabelModal code={selected.party_code} kindLabel={`${profileType} profile tag`} onClose={() => setShowThermalLabel(false)} />}
