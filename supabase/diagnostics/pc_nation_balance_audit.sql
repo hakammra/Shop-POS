@@ -1,5 +1,6 @@
 -- READ ONLY. Run in Retail Supabase SQL Editor and review the one result.
--- This does not correct any balance. Do not change records until the cause is known.
+-- Run after migration 095 and registration of the verified opening balances.
+-- This does not correct any balance.
 with profile as (
   select id,name,party_code,due_balance,store_credit_balance from public.customers where party_code='PC-8A5109'
 ), details as (
@@ -27,9 +28,10 @@ with profile as (
 )
 select jsonb_build_object('profile',to_jsonb(p),
   'stored_balance',p.due_balance-p.store_credit_balance,
+  'opening_balance',coalesce(o.amount,0),'opening_effective_date',o.effective_date,
   'document_movement',coalesce((select sum(balance_change) from movements),0),
   'consignment_movement',coalesce((select sum(balance_delta) from public.consignment_sale_ledger where owner_id=p.id),0),
-  'difference',p.due_balance-p.store_credit_balance-coalesce((select sum(balance_change) from movements),0)
+  'difference',p.due_balance-p.store_credit_balance-coalesce(o.amount,0)-coalesce((select sum(balance_change) from movements),0)
     -coalesce((select sum(balance_delta) from public.consignment_sale_ledger where owner_id=p.id),0),
   'documents',coalesce((select jsonb_agg(to_jsonb(m) order by document_date,created_at,id) from movements m),'[]'::jsonb)) audit
-from profile p;
+from profile p left join public.party_opening_balances o on o.profile_id=p.id;

@@ -1,5 +1,5 @@
 import { BUSINESS_TIME_ZONE, businessNow } from './businessClock';
-import { partyHistoryPaymentLines, partyHistoryType } from './partyHistory';
+import { isOpeningHistoryRow, partyHistoryPaymentLines, partyHistoryType } from './partyHistory';
 
 const DOCUMENT_LABELS = {
   invoice: 'Sales Invoice',
@@ -75,8 +75,9 @@ export async function createPartyTransactionHistoryPdf(party, transactions = [],
   const orderedRows = [...transactions];
   const outstanding = numberValue(history.recorded_balance);
   const balanceLabel = outstanding > 0.005 ? 'They owe the shop' : outstanding < -0.005 ? 'Shop owes them' : 'Settled';
-  const oldestDate = orderedRows.length ? orderedRows[orderedRows.length - 1].date || orderedRows[orderedRows.length - 1].created_at : null;
-  const newestDate = orderedRows.length ? orderedRows[0].date || orderedRows[0].created_at : null;
+  const datedEntries = orderedRows.map((row) => row.date || (!isOpeningHistoryRow(row) ? row.created_at : null)).filter(Boolean).sort((a,b) => new Date(a)-new Date(b));
+  const oldestDate = datedEntries[0];
+  const newestDate = datedEntries[datedEntries.length-1];
 
   let logoData = '';
   if (options.logoUrl) {
@@ -107,7 +108,7 @@ export async function createPartyTransactionHistoryPdf(party, transactions = [],
   pdf.text('TRANSACTION HISTORY', pageWidth - margin, margin + 5, { align: 'right' });
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(7.5);
-  pdf.text(`${orderedRows.length} document${orderedRows.length === 1 ? '' : 's'}`, pageWidth - margin, margin + 10, { align: 'right' });
+  pdf.text(`${orderedRows.length} entr${orderedRows.length === 1 ? 'y' : 'ies'}`, pageWidth - margin, margin + 10, { align: 'right' });
   pdf.setDrawColor(22, 136, 189);
   pdf.setLineWidth(.7);
   pdf.line(margin, margin + 22, pageWidth - margin, margin + 22);
@@ -148,19 +149,11 @@ export async function createPartyTransactionHistoryPdf(party, transactions = [],
 
   let tableY = profileY + 32;
   if (!history.reconciled) {
-    pdf.setFillColor(255, 241, 241);
-    pdf.setDrawColor(180, 45, 45);
-    pdf.roundedRect(margin, tableY, pageWidth - margin * 2, 23, 1, 1, 'FD');
     pdf.setTextColor(160, 32, 32);
-    pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(8);
-    pdf.text('BALANCE NEEDS REVIEW', margin + 3, tableY + 5);
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(7);
-    pdf.text(`Recorded history: ${money(history.history_net, currency)} | Difference from stored balance: ${money(history.difference, currency)}`, margin + 3, tableY + 10);
-    pdf.text('Running balances start at zero and do not reconcile with the stored balance above.', margin + 3, tableY + 15);
-    pdf.text('Check opening balances and missing or changed entries before relying on this statement.', margin + 3, tableY + 19);
-    tableY += 28;
+    pdf.text(`Balance difference: ${money(history.difference, currency)}`, margin, tableY + 3);
+    tableY += 7;
   }
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(6.7);
@@ -169,9 +162,9 @@ export async function createPartyTransactionHistoryPdf(party, transactions = [],
   })));
   const tableRows = orderedRows.map((row) => {
     return [
-      formatDate(row.date || row.document_date || row.created_at),
+      isOpeningHistoryRow(row) && !row.date ? 'Opening' : formatDate(row.date || row.document_date || row.created_at),
       partyHistoryType(row) || DOCUMENT_LABELS[row.document_type] || row.document_type || '-',
-      row.document_no || '-',
+      isOpeningHistoryRow(row) ? 'Brought forward' : row.document_no || '-',
       '',
       money(row.amount, currency),
       `${numberValue(row.balance_after) < 0 ? '-' : ''}${money(Math.abs(numberValue(row.balance_after)), currency)}`,
@@ -180,7 +173,7 @@ export async function createPartyTransactionHistoryPdf(party, transactions = [],
   });
   autoTable(pdf, {
     startY: tableY,
-    head: [['Date', 'Type', 'Document', 'Payment / credit', 'Document amount', 'Balance after', 'Status']],
+    head: [['Date', 'Type', 'Reference', 'Payment / credit', 'Amount', 'Balance after', 'Status']],
     body: tableRows.length ? tableRows : [['-', 'No documents', '-', '-', '-', '-', '-']],
     margin: { top: 14, left: margin, right: margin, bottom: 15 },
     showHead: 'everyPage',

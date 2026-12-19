@@ -1,5 +1,6 @@
 create role authenticated;
 create role anon;
+create role service_role;
 create schema auth;
 create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('test.user_id',true),'')::uuid$$;
 select set_config('test.user_id','00000000-0000-0000-0000-000000000099',false);
@@ -29,6 +30,8 @@ create table cashflow_entries(id uuid primary key default gen_random_uuid(),docu
   created_at timestamptz default now());
 create table consignment_sale_ledger(id uuid primary key default gen_random_uuid(),document_id uuid references documents(id),
   owner_id uuid references customers(id),balance_delta numeric(12,2));
+create table app_backups(id uuid primary key default gen_random_uuid(),status text default 'ready',snapshot jsonb default '{}',
+  row_counts jsonb default '{}',schema_version integer default 31,snapshot_size_bytes bigint default 0);
 create function next_document_no(text) returns text language sql as $$select $1||'-'||gen_random_uuid()::text$$;
 grant usage on schema auth,public to authenticated;
 grant select on all tables in schema public to authenticated;

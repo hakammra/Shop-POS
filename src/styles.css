@@ -6691,8 +6691,8 @@ body.pos-resizing {
 .party-history-payment { color: #68d99a; }
 .party-history-credit { color: #ff9090; }
 .party-history-balance { min-width: 150px; font-variant-numeric: tabular-nums; }
-.party-history-balance small { display: block; margin-top: 4px; font-size: 11px; }
-.party-history-reconciliation { margin: 0 14px 14px; padding: 12px 14px; border: 1px solid #ba5a5a; border-radius: 5px; background: color-mix(in srgb, #b72e2e 12%, var(--panel)); color: var(--text); }
-.party-history-reconciliation > strong { color: #ff9090; }
-.party-history-reconciliation p { margin: 5px 0 0; line-height: 1.5; font-size: 12px; }
+.party-history-opening-row { background: color-mix(in srgb, var(--primary) 7%, var(--panel)); border-top: 2px solid var(--line); }
+.party-history-opening-row td:nth-child(2) { font-weight: 700; }
+.party-history-difference { margin: 0 14px 12px; color: #ff9090; font-size: 12px; }
+.party-history-table .document-link-button { max-width: 170px; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .party-history-load-more { padding: 12px 14px; border-top: 1px solid var(--line); }

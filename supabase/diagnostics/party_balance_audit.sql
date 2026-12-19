@@ -1,6 +1,7 @@
 -- READ ONLY. Lists every profile whose stored balance differs from recorded
 -- business movements. A difference requires investigation, not an automatic reset.
--- Run in Retail Supabase SQL Editor. Requires no new migration or session token.
+-- Run after migration 095 and registration of the verified opening balances.
+-- Run in Retail Supabase SQL Editor; no POS session token is required.
 with payments as (
   select document_id,
     coalesce(sum(amount) filter(where entry_type='cash_in'),0) money_in,
@@ -26,8 +27,10 @@ with payments as (
   select profile_id,round(sum(delta),2) history_balance from events group by profile_id
 ), balances as (
   select c.id,c.party_code,c.name,round(c.due_balance-c.store_credit_balance,2) recorded_balance,
-    coalesce(t.history_balance,0) history_balance,
-    round(c.due_balance-c.store_credit_balance-coalesce(t.history_balance,0),2) difference
+    coalesce(o.amount,0) opening_balance,coalesce(t.history_balance,0) transaction_movement,
+    coalesce(o.amount,0)+coalesce(t.history_balance,0) history_balance,
+    round(c.due_balance-c.store_credit_balance-coalesce(o.amount,0)-coalesce(t.history_balance,0),2) difference
   from public.customers c left join totals t on t.profile_id=c.id
+  left join public.party_opening_balances o on o.profile_id=c.id
 )
 select * from balances where abs(difference)>0.005 order by abs(difference) desc,party_code,id;

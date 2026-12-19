@@ -9,7 +9,7 @@ const fn = (source, name) => source.match(new RegExp(`create or replace function
 test('party history reconciles actual invoice/payment writes without changing balances', async (t) => {
   const db = new PGlite();
   const query = async (text, params = []) => (await db.query(text, params)).rows;
-  const history = async (id, limit = 250, offset = 0) => (await query('select get_party_history_v94($1,$2,$3) data', [id,limit,offset]))[0].data;
+  const history = async (id, limit = 250, offset = 0) => (await query('select get_party_history_v95($1,$2,$3) data', [id,limit,offset]))[0].data;
   const net = async (id) => Number((await query('select due_balance-store_credit_balance net from customers where id=$1',[id]))[0].net);
   const customer = async (name, extra = {}) => (await query('insert into customers(name,party_code,is_supplier) values($1,$2,$3) returning id',[name,extra.code || name,extra.supplier ?? false]))[0].id;
   const delta = (id, amount) => query('select apply_customer_outstanding_delta($1,$2)',[id,amount]);
@@ -39,7 +39,8 @@ test('party history reconciles actual invoice/payment writes without changing ba
     await db.exec(fn(await read('supabase/sql/015_pos_payment_popup_customer_balance.sql'),'apply_customer_outstanding_delta'));
     await db.exec(await read('supabase/sql/020_pos_existing_balance_settlement.sql'));
     await db.exec(fn(await read('supabase/sql/029_party_payments_cashflow_documents.sql'),'save_party_payment_v29'));
-    const migration = await read('supabase/sql/094_party_history_balances.sql');
+    await db.exec(await read('supabase/sql/094_party_history_balances.sql'));
+    const migration = await read('supabase/sql/095_party_opening_balance_history.sql');
     await db.exec(migration);
     product = (await query('insert into products default values returning id'))[0].id;
     await query('insert into stock_balances(product_id) values($1)',[product]);
@@ -76,7 +77,7 @@ test('party history reconciles actual invoice/payment writes without changing ba
       assert.deepEqual(data.rows.map((r)=>r.balance_after),[17200,4550,0,13400,7900,0,0,0]);
       assert.equal(data.rows.find((r)=>r.document_type==='customer_payment').balance_delta,-13400);
     });
-    await t.test('the PDF’s 26250 balance is flagged as a 9050 discrepancy rather than silently corrected', async () => {
+    await t.test('an unregistered balance difference is reported without inventing an opening', async () => {
       await delta(pc,9050);
       const data = await history(pc);
       assert.equal(data.history_net,17200);
@@ -101,6 +102,61 @@ test('party history reconciles actual invoice/payment writes without changing ba
       assert.equal(data.history_net,-200);
       assert.equal(data.rows.find((r)=>r.document_no==='CREDIT-USED').balance_delta,300);
       assert.equal(data.reconciled,true);
+    });
+    await t.test('recording a previously applied opening adds a history row without applying the amount again', async () => {
+      await delta(pc,9050);
+      const before = await query('select * from customers where id=$1',[pc]);
+      const docs = await query('select * from documents order by id');
+      const flows = await query('select * from cashflow_entries order by id');
+      await query("insert into party_opening_balances(profile_id,effective_date,amount,source_note) values($1,'2026-09-01',9050,'Original owner-supplied opening already applied')",[pc]);
+      const data = await history(pc);
+      assert.equal(data.recorded_balance,26250);
+      assert.equal(data.opening_balance,9050);
+      assert.equal(data.transaction_net,17200);
+      assert.equal(data.history_net,26250);
+      assert.equal(data.document_count,8);
+      assert.equal(data.total_count,9);
+      assert.equal(data.reconciled,true);
+      assert.equal(data.difference,0);
+      assert.equal(data.rows[0].balance_after,26250);
+      assert.equal(data.rows.find((r)=>r.document_no==='2610000385').balance_after,13600);
+      const opening=data.rows.at(-1);
+      assert.equal(opening.row_kind,'opening_balance');
+      assert.equal(opening.balance_after,9050);
+      assert.equal(opening.document_no,null);
+      assert.deepEqual(opening.payments,[]);
+      assert.deepEqual(await query('select * from customers where id=$1',[pc]),before);
+      assert.deepEqual(await query('select * from documents order by id'),docs);
+      assert.deepEqual(await query('select * from cashflow_entries order by id'),flows);
+      assert.equal((await query(await read('supabase/diagnostics/party_balance_audit.sql'))).some((r)=>r.id===pc),false);
+      await assert.rejects(query("insert into party_opening_balances(profile_id,amount,source_note) values($1,9050,'Duplicate')",[pc]),/unique constraint/);
+      await query('delete from party_opening_balances where profile_id=$1',[pc]);
+      await delta(pc,-9050);
+    });
+    await t.test('unknown opening dates stay unknown and negative starting credit remains signed', async () => {
+      const id=await customer('Opening credit');
+      await delta(id,-500);
+      await query("insert into party_opening_balances(profile_id,amount,source_note) values($1,-500,'Verified earlier credit')",[id]);
+      await sale(id,'USING-OPENING-CREDIT','2026-09-01T09:00:00Z',300,[]);
+      const data=await history(id);
+      assert.equal(data.history_net,-200);
+      assert.equal(data.reconciled,true);
+      assert.equal(data.rows.at(-1).date,null);
+      assert.equal(data.rows.at(-1).balance_after,-500);
+      assert.equal(data.rows[0].balance_after,-200);
+    });
+    await t.test('an opening stays on the oldest page while all page balances include it', async () => {
+      const id=await customer('Paged opening');
+      await delta(id,1000);
+      await query("insert into party_opening_balances(profile_id,amount,source_note) values($1,1000,'Already-applied opening')",[id]);
+      await query("insert into documents(customer_id,document_type,status) select $1,'job','completed' from generate_series(1,300)",[id]);
+      const first=await history(id,250);
+      const last=await history(id,250,250);
+      assert.equal(first.total_count,301);
+      assert.equal(first.document_count,300);
+      assert.equal(first.rows[0].balance_after,1000);
+      assert.equal(last.rows.at(-1).row_kind,'opening_balance');
+      assert.equal(first.snapshot_key,last.snapshot_key);
     });
     await t.test('returns kept as credit reduce debt while cash refunds have no extra balance effect', async () => {
       const id = await customer('Returns');
@@ -167,20 +223,46 @@ test('party history reconciles actual invoice/payment writes without changing ba
     });
     await t.test('caller permissions and profile row security are retained', async () => {
       const hidden = await customer('Hidden profile');
+      await delta(hidden,10);
+      await query("insert into party_opening_balances(profile_id,amount,source_note) values($1,10,'Hidden opening')",[hidden]);
       const [p] = await query(`select prosecdef,has_function_privilege('anon',oid,'EXECUTE') anon,
-        has_function_privilege('authenticated',oid,'EXECUTE') authenticated from pg_proc where proname='get_party_history_v94'`);
+        has_function_privilege('authenticated',oid,'EXECUTE') authenticated from pg_proc where proname='get_party_history_v95'`);
       assert.deepEqual(p,{prosecdef:false,anon:false,authenticated:true});
       await db.exec('set role authenticated');
       try {
         assert.equal((await history(pc)).recorded_balance,17200);
         await assert.rejects(history(hidden),/profile not found/);
+        assert.deepEqual(await query('select * from party_opening_balances where profile_id=$1',[hidden]),[]);
+        await assert.rejects(query("insert into party_opening_balances(profile_id,amount,source_note) values($1,10,'Unauthorized')",[pc]),/permission denied/);
+        await query('select * from party_opening_balances');
       } finally { await db.exec('reset role'); }
       await query("select set_config('test.user_id','',false)");
       await assert.rejects(history(pc),/Sign in to view/);
       await query("select set_config('test.user_id','00000000-0000-0000-0000-000000000099',false)");
     });
+    await t.test('opening history is captured and restored with logical backups', async () => {
+      const [backup]=await query("insert into app_backups(snapshot) values('{}') returning *");
+      const original=await query('select * from party_opening_balances order by profile_id');
+      const balances=await query('select * from customers order by id');
+      assert.equal(backup.row_counts.party_opening_balances,original.length);
+      assert.equal(backup.snapshot.party_opening_balances.length,original.length);
+      assert.equal(backup.schema_version,95);
+      await query('update party_opening_balances set amount=amount+1');
+      await db.exec("set shop_pos.restore_mode='on'");
+      try {await query("update app_backups set status='restored' where id=$1",[backup.id]);}
+      finally {await db.exec('reset shop_pos.restore_mode');}
+      assert.deepEqual(await query('select * from party_opening_balances order by profile_id'),original);
+      assert.deepEqual(await query('select * from customers order by id'),balances);
+      assert.equal((await history(pc)).history_net,17200);
+    });
+    await t.test('opening metadata follows parent cleanup during a restore or reset', async () => {
+      const id=await customer('Disposable restore profile');
+      await query("insert into party_opening_balances(profile_id,amount,source_note) values($1,100,'Restore fixture')",[id]);
+      await query('delete from customers where id=$1',[id]);
+      assert.deepEqual(await query('select * from party_opening_balances where profile_id=$1',[id]),[]);
+    });
     await t.test('safe reruns and read-only history do not rewrite balances or financial records', async () => {
-      const tables=['customers','documents','cashflow_entries'];
+      const tables=['customers','documents','cashflow_entries','party_opening_balances'];
       const snapshots=await Promise.all(tables.map((name)=>query(`select * from ${name} order by id`)));
       const first=await history(pc);
       await db.exec(migration);

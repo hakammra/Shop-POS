@@ -8,6 +8,8 @@ Follow-up added **16 December 2026**: product search relevance, migration 093 an
 
 Later follow-up **16 December 2026**: corrected 093 for restricted Supabase parameter permissions and prepared customer/supplier running history balances, migration 094 and read-only balance audits. See section 19. The PC Nation live discrepancy has not yet been resolved; do not represent it as fixed.
 
+**Resolved opening-balance investigation, 16 December 2026:** all 16 reported differences exactly match opening balances previously supplied by the owner. Section 20 records the evidence and the replacement history calculation (095). PC Nation's stored LKR 26,250 is correct. Do not reset any of these balances.
+
 This is a portable guide to the existing Retail POS project. Paths below are relative to the repository root unless stated otherwise. Read this document together with the actual source and SQL; it is a dated handover, not proof of the current production deployment.
 
 ## 1. Prompt to give the next AI
@@ -647,8 +649,26 @@ The owner supplied `C:/Users/abdul/Downloads/PC-8A5109-transaction-history.pdf`,
 - Read-only SQL Editor investigations are in `supabase/diagnostics/pc_nation_balance_audit.sql` (profile/documents/payment detail) and `supabase/diagnostics/party_balance_audit.sql` (all profiles with differences). They need neither the new RPC nor a POS token.
 - Tests use real `apply_customer_outstanding_delta`, base `save_pos_invoice` from 020 and `save_party_payment_v29` functions against disposable PostgreSQL tables. The eight stated transactions produce stored/history LKR 17,200; injecting a separate LKR 9,050 discrepancy leaves stored LKR 26,250 and flags it. Other checks cover existing credit, returns, paid methods excluded from cashflow totals, supplier payments, cancelled reservation advances, consignment owners, more than 300 documents, permissions/RLS and safe read-only reruns. This tests the accounting core; it is not an audit of the live deployment or every checkout wrapper.
 - Validation: the production build passed and the combined ordinary/SQL suites reported 82 passing checks. Local browser sample-data checks confirmed dark desktop/mobile display, payment/credit colors, reconciliation warnings and table document callbacks. Generated sample PDFs were rendered and visually inspected for both matching and mismatching balances. The local samples are not replacements for the owner's real PC Nation statement.
-- **Outstanding:** no connected Supabase access was available. Supabase connection was suggested for read-only diagnosis, and a question about an old/opening LKR 9,050 balance was asked. Until connection or SQL audit results arrive, the cause and breadth of the live discrepancy remain unverified. Do not reset balances, tell the owner the problem is only visual, or certify other customers as unaffected.
+- **Historical investigation limitation, since resolved in section 20:** this first audit omitted the existing openings and incorrectly described the resulting differences as unresolved. The earlier chat and the authenticated Supabase CLI connection were subsequently recovered. Do not rely on the zero-opening assumption above for the 16 original profiles.
 - Latest migration is 094; the next unused number is 095 in this checkout. Preserve the pre-existing untracked `supabase/maintenance/` directory.
+
+## 20. Verified opening balances and clean history — 16 December 2026
+
+The original project chat (`Review project for improvements`) was recovered through `read_thread`. The owner first supplied 13 starting receivables totalling LKR 263,945 (including Global Trandings 31,195, Sahara Computers 19,850 and Akeel 141,000). The earlier assistant applied them directly to customer totals and verified them, without creating sale or payment documents. A later owner request supplied Universal Mobiles 8,800, PC Nation 9,050 and techno computers 50,000, totalling LKR 67,850, effective 1 September 2026. The latter are also recorded in the live private `customer_opening_credit_audit_20260901` table and the original untracked September maintenance SQL.
+
+Every one of the 16 differences in the owner's CSV equals its original opening amount. Combined openings are LKR 331,795; unexplained differences after including them are zero. PC Nation's stored LKR 26,250 = opening 9,050 + recorded document movements 17,200. The issue was the recently added history/audit calculation omitting known openings, not an incorrect PC Nation stored total or split payment.
+
+- `095_party_opening_balance_history.sql` creates read-only, RLS-protected `party_opening_balances` metadata and a new invoker RPC `get_party_history_v95`. The frontend uses v95; old v94 remains for compatibility. No existing document/customer/payment/accounting function is replaced.
+- The owner import is `supabase/maintenance/2026-12-16_record_original_opening_balances.sql`. It records the exact 16 verified original openings without applying them again. It checks IDs/names, refuses conflicting opening data, and is safe to rerun. Keep this file local; the numbered schema migration contains no customer-specific balances. Preserve all older maintenance files unchanged.
+- Run 095, then the new owner import, then deploy/refresh the frontend. No Edge Function change. The first 13 original effective dates were not specified, so their date stays NULL and is displayed as Opening; the other three retain 2026-09-01. Opening rows always precede document movements in the balance calculation and appear last in newest-first history. Never use the present residual difference as an inferred opening.
+- The RPC includes opening rows and `opening_balance`, `transaction_net`, combined `history_net`, and `document_count`. Every page's running balances and reconciliation include openings before limiting rows. Snapshot fingerprints include opening metadata. Recording an opening cannot add cash, stock, sales, accounting entries or a second customer balance movement.
+- History/PDF now show Opening Balance / Brought forward, retain green payments and red credit, remove long review instructions and per-row change captions, and show only a compact line for a genuine remaining difference. Opening rows have no document-preview action. Document count excludes them; entry count includes them.
+- The read-only diagnostics now join the verified opening metadata and require 095 plus the registration script. The global audit should be empty for the provided 16-profile snapshot after registration.
+- New logical backups include and restore opening metadata through the existing snapshot trigger pattern. Parent deletion cascades opening metadata so core restore/reset can recreate profiles. Older snapshots without the metadata do not infer an opening; review registration against the restored state. No existing backup or reset function body is replaced.
+- Existing CLI access works with `npx --yes supabase@2.116.0 db query --linked ...` outside the restricted network environment. Read-only live queries verified the private three-profile opening audit. Do not reveal credentials or fetch service-role secrets merely to inspect balances.
+- A disposable local PostgreSQL verification replayed the original 16-profile export and PC Nation's actual eight exported document/payment entries. Registering all 16 openings reconciled every profile; reruns preserved opening rows and every customer/document/payment record. The shared integration suite also checks signed openings, unknown dates, pagination, duplicate prevention, RLS and no financial rewrites.
+- Validation: production build passed; the combined ordinary/SQL run passed 86 checks, followed by 18 passing party-history checks after adding backup/restore coverage (including the two new backup cases). The 16-profile import replay was rerun successfully against the final SQL. Desktop/mobile preview and rendered PDF show a clean opening row, correct PC Nation LKR 26,250, no false warning, and no invoice action on the opening row. No live migration, registration, commit or deployment was performed in this task.
+- These changes are prepared locally for owner deployment. The next unused migration number is 096; re-check before using it.
 
 ## Appendix: Retail SQL filenames at handover
 
@@ -745,4 +765,5 @@ The following index is a filename inventory, **not** a command to execute every 
 092_server_business_time.sql
 093_product_search_relevance.sql
 094_party_history_balances.sql
+095_party_opening_balance_history.sql
 ```

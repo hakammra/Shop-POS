@@ -203,6 +203,7 @@ const REALTIME_TABLES = [
   'documents',
   'document_items',
   'customers',
+  'party_opening_balances',
   'suppliers',
   'products',
   'stock_balances',
@@ -10514,7 +10515,7 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
     else setPartyHistory(null);
     return () => historyRequests.current.cancel();
   }, [selectedId]);
-  useRealtimeRefresh(['customers', 'suppliers', 'documents', 'document_items', 'cashflow_entries'], () => {
+  useRealtimeRefresh(['customers', 'suppliers', 'documents', 'document_items', 'cashflow_entries', 'party_opening_balances'], () => {
     loadRows();
     if (selectedId) loadTransactions(selectedId);
   });
@@ -11004,7 +11005,7 @@ function CustomersSuppliersPage({ isAdmin = false, customerTarget = null, onCust
           <StatCard label="Profile Code" value={selected.party_code || 'Run migration 052'} />
           <StatCard className={`party-balance-stat ${balanceState}`} label={balanceState === 'receivable' ? 'Outstanding receivable' : balanceState === 'payable' ? 'Outstanding payable' : 'Outstanding balance'} value={money(Math.abs(selectedOutstanding))} />
           <StatCard className={`party-balance-status ${balanceState}`} label="Balance status" value={balanceState === 'receivable' ? 'They owe the shop' : balanceState === 'payable' ? 'Shop owes them' : 'Settled'} />
-          <StatCard label="Documents" value={currentHistory?.total_count ?? (historyLoading ? 'Loading…' : '—')} />
+          <StatCard label="Documents" value={currentHistory?.document_count ?? currentHistory?.total_count ?? (historyLoading ? 'Loading…' : '—')} />
         </div>
 
         <div className="party-detail-grid-v17 party-history-only">

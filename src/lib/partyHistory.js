@@ -1,12 +1,12 @@
 export const PARTY_HISTORY_PAGE_SIZE = 250;
 
 export async function fetchPartyHistory(client, profileId, { offset = 0, limit = PARTY_HISTORY_PAGE_SIZE, signal } = {}) {
-  let request = client.rpc('get_party_history_v94', { p_profile_id: profileId, p_limit: limit, p_offset: offset });
+  let request = client.rpc('get_party_history_v95', { p_profile_id: profileId, p_limit: limit, p_offset: offset });
   if (signal) request = request.abortSignal(signal);
   const { data, error } = await request;
   if (error) {
-    if (/get_party_history_v94|schema cache|could not find the function/i.test(error.message || '')) {
-      throw new Error('Run migration 094_party_history_balances.sql in Retail Supabase, then refresh this profile.');
+    if (/get_party_history_v95|schema cache|could not find the function/i.test(error.message || '')) {
+      throw new Error('Run migration 095_party_opening_balance_history.sql in Retail Supabase, then refresh this profile.');
     }
     throw error;
   }
@@ -28,7 +28,12 @@ export async function fetchCompletePartyHistory(client, profileId) {
 }
 
 export function partyHistoryType(row) {
+  if (isOpeningHistoryRow(row)) return 'Opening Balance';
   return row.history_type === 'consignment_sale' ? 'Consignment Payable' : null;
+}
+
+export function isOpeningHistoryRow(row) {
+  return row.row_kind === 'opening_balance';
 }
 
 export function partyHistoryPaymentLines(row) {

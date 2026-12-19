@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchPartyHistory,fetchCompletePartyHistory,partyHistoryPaymentLines } from '../src/lib/partyHistory.js';
+import { fetchPartyHistory,fetchCompletePartyHistory,partyHistoryPaymentLines,partyHistoryType,isOpeningHistoryRow } from '../src/lib/partyHistory.js';
 
 const clientFor = (handler) => ({ rpc(name,args) { const response = Promise.resolve().then(()=>handler(name,args)); response.abortSignal=()=>response; return response; } });
 const page = (rows,extra={}) => ({profile_id:'pc',rows,total_count:rows.length,snapshot_key:'same',...extra});
@@ -12,7 +12,7 @@ test('split payments retain actual amounts and distinguish cash from credit',()=
 });
 test('history requests preserve the exact profile and pagination scope',async()=>{
   const client=clientFor((name,args)=>{
-    assert.equal(name,'get_party_history_v94');
+    assert.equal(name,'get_party_history_v95');
     assert.deepEqual(args,{p_profile_id:'pc',p_limit:250,p_offset:250});
     return {data:page([{id:'a'}]),error:null};
   });
@@ -24,7 +24,7 @@ test('another profile’s response or malformed data cannot become the selected 
   }
 });
 test('missing migration and real database failures stop history rather than fabricating a balance',async()=>{
-  await assert.rejects(fetchPartyHistory(clientFor(()=>({error:{message:'Could not find get_party_history_v94 in the schema cache'}})),'pc'),/094_party_history_balances/);
+  await assert.rejects(fetchPartyHistory(clientFor(()=>({error:{message:'Could not find get_party_history_v95 in the schema cache'}})),'pc'),/095_party_opening_balance_history/);
   await assert.rejects(fetchPartyHistory(clientFor(()=>({error:new Error('permission denied')})),'pc'),/permission denied/);
 });
 test('PDF history fetches every page and keeps server reconciliation metadata',async()=>{
@@ -39,4 +39,12 @@ test('PDF creation stops when transactions change or an incomplete page is retur
     const client=clientFor((name,args)=>({data:args.p_offset?next:page([{id:'first'}],{total_count:2}),error:null}));
     await assert.rejects(fetchCompletePartyHistory(client,'pc'),/changed while preparing/);
   }
+});
+
+test('opening rows are identified without treating them as payment documents',()=>{
+  const row={row_kind:'opening_balance',amount:9050,payments:[]};
+  assert.equal(isOpeningHistoryRow(row),true);
+  assert.equal(partyHistoryType(row),'Opening Balance');
+  assert.deepEqual(partyHistoryPaymentLines(row),[]);
+  assert.equal(isOpeningHistoryRow({row_kind:'document'}),false);
 });
