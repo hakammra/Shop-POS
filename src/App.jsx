@@ -8535,6 +8535,9 @@ function emptyProductForm(categoryId = '') {
   return {
     id: null,
     name: '',
+    is_wholesale_linked: false,
+    wholesale_name: '',
+    retail_display_name: '',
     category_id: categoryId === 'all' || categoryId === 'uncategorized' ? '' : categoryId,
     item_code: '',
     barcode: '',
@@ -8985,6 +8988,9 @@ function ProductsPage({ assistantTarget = null } = {}) {
     setForm({
       id: product.product_id,
       name: product.name || '',
+      is_wholesale_linked: product.is_wholesale_linked === true,
+      wholesale_name: product.wholesale_name || product.name || '',
+      retail_display_name: product.retail_display_name || '',
       category_id: product.category_id || '',
       item_code: product.item_code || '',
       barcode: product.barcode || '',
@@ -9046,6 +9052,10 @@ function ProductsPage({ assistantTarget = null } = {}) {
       is_active: form.status === 'active',
       online_visible: false
     };
+    if (form.is_wholesale_linked) {
+      payload.retail_display_name = form.retail_display_name.trim() || null;
+      payload.name = payload.retail_display_name || form.wholesale_name || payload.name;
+    }
 
     let result;
     if (editingProduct) {
@@ -9055,7 +9065,9 @@ function ProductsPage({ assistantTarget = null } = {}) {
     }
 
     if (result.error) {
-      setError(result.error.message);
+      setError(form.is_wholesale_linked && /retail_display_name.*(?:schema cache|does not exist)|(?:could not find|column).*retail_display_name/i.test(result.error.message)
+        ? 'Run migration 096_wholesale_retail_display_names.sql in Retail Supabase, then save again.'
+        : result.error.message);
       setBusy(false);
       return;
     }
@@ -9293,7 +9305,10 @@ function ProductsPage({ assistantTarget = null } = {}) {
                 <button className="secondary-button" onClick={() => setShowForm(false)}>Close</button>
               </div>
               <form className="product-form-grid" onSubmit={saveProduct}>
-                <label className="product-name-field">Name<input value={form.name} onFocus={selectAllText} onChange={(e) => setForm({ ...form, name: e.target.value })} required /></label>
+                {form.is_wholesale_linked ? <>
+                  <label className="product-name-field">Wholesale name<input value={form.wholesale_name} readOnly /></label>
+                  <label className="product-name-field">Retail display name<input value={form.retail_display_name} onFocus={selectAllText} onChange={(e) => setForm({ ...form, retail_display_name: e.target.value })} placeholder="Leave blank to use the wholesale name" /><small className="product-display-name-help">Shown in Retail POS and on new customer documents. Catalog refresh keeps this name. Clear it to use the wholesale name.</small></label>
+                </> : <label className="product-name-field">Name<input value={form.name} onFocus={selectAllText} onChange={(e) => setForm({ ...form, name: e.target.value })} required /></label>}
                 <label>Category
                   <select value={form.category_id} onChange={(e) => setForm({ ...form, category_id: e.target.value })}>
                     <option value="">No category</option>
@@ -9327,7 +9342,7 @@ function ProductsPage({ assistantTarget = null } = {}) {
                   <label>Owner payout per unit <InfoTip text="The amount owed to the owner only after one unit sells. It is also the cost used for gross-profit calculation." /><input type="number" min="0" step="0.01" value={form.consignment_unit_payout} onFocus={selectAllText} onChange={(e) => { const payout = Number(e.target.value); setForm({ ...form, consignment_unit_payout: payout, avg_cost: payout, markup: markupPercent(payout, form.selling_price) }); }} /></label>
                 </>}
                 <label>Low stock level <InfoTip text="This is only the warning threshold. Current quantities are managed and viewed on the Stock page." /><input type="number" step="1" disabled={form.track_inventory === false} value={form.min_stock_level} onFocus={selectAllText} onChange={(e) => setForm({ ...form, min_stock_level: Number(e.target.value) })} /></label>
-                <label>Warranty months <InfoTip text="Default warranty period used when registering a sold unit. Use 0 for products without warranty." /><input type="number" min="0" step="1" value={form.warranty_months} onFocus={selectAllText} onChange={(e) => setForm({ ...form, warranty_months: Number(e.target.value) })} /></label>
+                <label>{form.is_wholesale_linked ? 'Retail warranty months' : 'Warranty months'} <InfoTip text="Default warranty period used when registering a sold unit. Use 0 for products without warranty. Changing the display name does not change this period." /><input type="number" min="0" step="1" value={form.warranty_months} onFocus={selectAllText} onChange={(e) => setForm({ ...form, warranty_months: Number(e.target.value) })} /></label>
                 <label className="checkbox-label product-warranty-toggle"><input type="checkbox" checked={!!form.serial_required} onChange={(e) => setForm({ ...form, serial_required: e.target.checked })} /> Serial number required for warranty</label>
                 <label>Status
                   <select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })}>

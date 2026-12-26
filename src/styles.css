@@ -876,6 +876,7 @@ tr:hover td { background: #303030; }
 }
 .product-form-grid .product-name-field { grid-column: 1 / -1; }
 .product-form-grid .product-name-field input { font-size: 15px; }
+.product-display-name-help { display: block; margin-top: 6px; color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.4; }
 .product-form-grid .form-note {
   grid-column: span 3;
   color: var(--muted);

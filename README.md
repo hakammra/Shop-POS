@@ -174,6 +174,12 @@ The reset requires the exact phrase `RESET SHOP DATA` and creates a manual safet
 
 Uploaded storefront image files are retained in Supabase Storage so the safety backup can restore their product links. Remove orphaned files separately only after the reset has been checked and the safety backup is no longer needed.
 
+## Wholesale Catalog retail names
+
+Run `supabase/sql/096_wholesale_retail_display_names.sql` in **Retail Supabase** after 095, then deploy the frontend. In **Products → select a Wholesale Catalog item → Edit**, the original **Wholesale name** is read-only and **Retail display name** is optional. For example, keep the source's “4 month warranty” name and enter a Retail name saying “3 month warranty”. Catalog refresh preserves the Retail name; clearing it follows the latest Wholesale name again. Product UUID links, availability and transfer pricing keep their existing behaviour. New Retail sale lines, searches and labels use the Retail name; saved historical document descriptions are not rewritten.
+
+Set **Retail warranty months** to the warranty actually offered (for example, 3). Changing the name does not automatically change this separate registration setting. Existing Retail warranty settings already survive catalog sync. No Wholesale-project or Edge Function deployment is required. Existing product-management permissions apply, and the optional name is included in product backup records. Regression checks: `node --test tests/wholesaleDisplayNameSql.integration.mjs` using the existing local PGlite installation.
+
 ## Documents filters and mobile layout
 
 Customer / Supplier now scopes the Documents database query before its 250-row page. **All** includes matching sales, purchases and other document types, with **Load older documents** for additional matching rows. Both customer profiles and legacy supplier records are searched, and older responses cannot replace the current filters. No SQL or Edge Function deployment is needed; deploy the frontend and refresh the POS. Mobile action buttons, document tabs and quick filters share normal page flow so fixed sticky offsets cannot leave a gap or cover the next row. Both button rows retain horizontal scrolling.
