@@ -8,6 +8,7 @@ import PaymentAccountLedger from './components/PaymentAccountLedger';
 import ServerTimeGate from './components/ServerTimeGate';
 import { BUSINESS_TIME_ZONE, businessNow, businessDateInput, businessCalendarDate, businessDayStart, nextBusinessDayStart, todayInputDate } from './lib/businessClock';
 import { createLatestRequest } from './lib/catalogSearch';
+import { loadDocumentPage } from './lib/documentSearch';
 import { buildPeriodCashflowLedger, isManualCashflowDocument } from './lib/cashflowLedger';
 import { supabase } from './lib/supabaseClient';
 import { createPartyTransactionHistoryPdf } from './lib/partyTransactionHistoryPdf';
@@ -3737,6 +3738,10 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
     return false;
   };
   const [documents, setDocuments] = useState([]);
+  const [documentsLoading, setDocumentsLoading] = useState(false);
+  const [hasMoreDocuments, setHasMoreDocuments] = useState(false);
+  const [documentOffset, setDocumentOffset] = useState(0);
+  const documentRequestRef = useRef(createLatestRequest());
   const [selected, setSelected] = useState(null);
   const [items, setItems] = useState([]);
   const [companySettings, setCompanySettings] = useState(DEFAULT_COMPANY_SETTINGS);
@@ -3759,7 +3764,6 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
   const [error, setError] = useState('');
 
   useEffect(() => {
-    loadDocuments();
     loadDocumentFilterParties();
     fetchCompanySettings().then(setCompanySettings).catch(() => {});
   }, []);
@@ -3813,8 +3817,18 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
   useRealtimeRefresh(['company_settings'], () => fetchCompanySettings().then(setCompanySettings).catch(() => {}));
 
   useEffect(() => {
+    documentRequestRef.current.cancel();
+    setDocuments([]);
+    setSelected(null);
+    setItems([]);
+    setDocumentOffset(0);
+    setHasMoreDocuments(false);
+    setDocumentsLoading(true);
     const timeout = setTimeout(() => loadDocuments(), 300);
-    return () => clearTimeout(timeout);
+    return () => {
+      clearTimeout(timeout);
+      documentRequestRef.current.cancel();
+    };
   }, [filters]);
 
   useEffect(() => {
@@ -3830,114 +3844,113 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
     window.localStorage.setItem(DOCUMENT_DRAFT_TABS_KEY, JSON.stringify(draftTabs));
   }, [documentTabs]);
 
-  async function loadDocuments(preserveSelection = false) {
+  async function loadDocuments(preserveSelection = false, append = false) {
+    const request = documentRequestRef.current.start();
+    setDocumentsLoading(true);
     setError('');
     if (!preserveSelection) setMessage('');
+    try {
+      let matchingDocumentIds = null;
+      if (filters.product.trim()) {
+        const cleanProduct = filters.product.trim().replace(/,/g, ' ');
+        const { data: matchItems, error: matchError } = await supabase
+          .from('document_items')
+          .select('document_id')
+          .or(`item_code.ilike.%${cleanProduct}%,description.ilike.%${cleanProduct}%`)
+          .limit(1000).abortSignal(request.signal);
 
-    let matchingDocumentIds = null;
-    if (filters.product.trim()) {
-      const cleanProduct = filters.product.trim().replace(/,/g, ' ');
-      const { data: matchItems, error: matchError } = await supabase
-        .from('document_items')
-        .select('document_id')
-        .or(`item_code.ilike.%${cleanProduct}%,description.ilike.%${cleanProduct}%`)
-        .limit(1000);
+        if (!request.isCurrent()) return;
+        if (matchError) throw matchError;
 
-      if (matchError) {
-        setError(matchError.message);
-        return;
+        matchingDocumentIds = [...new Set((matchItems || []).map((row) => row.document_id).filter(Boolean))];
+        if (!matchingDocumentIds.length) {
+          setDocuments([]);
+          setSelected(null);
+          setItems([]);
+          setDocumentOffset(0);
+          setHasMoreDocuments(false);
+          return;
+        }
       }
 
-      matchingDocumentIds = [...new Set((matchItems || []).map((row) => row.document_id).filter(Boolean))];
-      if (!matchingDocumentIds.length) {
-        setDocuments([]);
+      const page = await loadDocumentPage(supabase, {
+        filters, matchingDocumentIds, offset: append ? documentOffset : 0,
+        periodStart: filters.periodFrom ? businessDayStart(filters.periodFrom).toISOString() : null,
+        periodEnd: filters.periodTo ? nextBusinessDayStart(filters.periodTo).toISOString() : null,
+        signal: request.signal
+      });
+      if (!request.isCurrent()) return;
+      let filtered = page.rows;
+
+      const customerIds = [...new Set(filtered.map((doc) => doc.customer_id).filter(Boolean))];
+      const supplierIds = [...new Set(filtered.map((doc) => doc.supplier_id).filter(Boolean))];
+      const paymentIds = [...new Set(filtered.map((doc) => doc.payment_method_id).filter(Boolean))];
+      const staffIds = [...new Set(filtered.flatMap((doc) => [doc.created_by_staff_id, doc.updated_by_staff_id]).filter(Boolean))];
+      const documentIds = filtered.map((doc) => doc.id);
+
+      const [customerLookupRes, supplierLookupRes, paymentLookupRes, staffLookupRes, flowLookupRes] = await Promise.all([
+        customerIds.length ? supabase.from('customers').select('id, name').in('id', customerIds).abortSignal(request.signal) : Promise.resolve({ data: [] }),
+        supplierIds.length ? supabase.from('suppliers').select('id, name').in('id', supplierIds).abortSignal(request.signal) : Promise.resolve({ data: [] }),
+        paymentIds.length ? supabase.from('payment_methods').select('id, name').in('id', paymentIds).abortSignal(request.signal) : Promise.resolve({ data: [] }),
+        staffIds.length ? supabase.from('staff_directory_v38').select('id, full_name').in('id', staffIds).abortSignal(request.signal) : Promise.resolve({ data: [] }),
+        documentIds.length ? supabase.from('cashflow_entries').select('document_id, account_name, payment_method_id, payment_methods(name)').in('document_id', documentIds).order('created_at', { ascending: true }).abortSignal(request.signal) : Promise.resolve({ data: [] })
+      ]);
+      if (!request.isCurrent()) return;
+      const lookupError = [customerLookupRes, supplierLookupRes, paymentLookupRes, staffLookupRes, flowLookupRes].find((result) => result.error)?.error;
+      if (lookupError) throw lookupError;
+
+      const customerMap = new Map((customerLookupRes.data || []).map((row) => [row.id, row.name]));
+      const supplierMap = new Map((supplierLookupRes.data || []).map((row) => [row.id, row.name]));
+      const paymentMap = new Map((paymentLookupRes.data || []).map((row) => [row.id, row.name]));
+      const staffMap = new Map((staffLookupRes.data || []).map((row) => [row.id, row.full_name]));
+      const documentPaymentMap = new Map();
+      for (const flow of flowLookupRes.data || []) {
+        const label = flow.payment_methods?.name || flow.account_name || '';
+        if (!label) continue;
+        const names = documentPaymentMap.get(flow.document_id) || [];
+        if (!names.includes(label)) names.push(label);
+        documentPaymentMap.set(flow.document_id, names);
+      }
+
+      filtered = filtered.map((doc) => ({
+        ...doc,
+        party_name: customerMap.get(doc.customer_id) || supplierMap.get(doc.supplier_id) || doc.recipient_name || '',
+        payment_method_name: (documentPaymentMap.get(doc.id) || []).join(', ') || paymentMap.get(doc.payment_method_id) || '',
+        user_name: staffMap.get(doc.created_by_staff_id) || '',
+        updated_by_name: staffMap.get(doc.updated_by_staff_id) || ''
+      }));
+
+      if (filters.customer.trim()) {
+        const key = filters.customer.trim().toLowerCase();
+        filtered = filtered.filter((doc) => (doc.party_name || '').toLowerCase().includes(key));
+      }
+      if (filters.paid) {
+        filtered = filtered.filter((doc) => {
+          const paidStatus = paidStatusLabel(doc).toLowerCase();
+          return paidStatus === filters.paid;
+        });
+      }
+      if (filters.user.trim()) {
+        const userKey = filters.user.trim().toLowerCase();
+        filtered = filtered.filter((doc) => `${doc.user_name || ''} ${doc.updated_by_name || ''}`.toLowerCase().includes(userKey));
+      }
+
+      setDocuments((current) => append ? [...new Map([...current, ...filtered].map((row) => [row.id, row])).values()] : filtered);
+      setDocumentOffset(page.nextOffset);
+      setHasMoreDocuments(page.hasMore);
+      if (preserveSelection || append) {
+        if (!append) {
+          setSelected((current) => current ? filtered.find((row) => row.id === current.id) || null : null);
+          setItems((current) => selected?.id && filtered.some((row) => row.id === selected.id) ? current : []);
+        }
+      } else {
         setSelected(null);
         setItems([]);
-        return;
       }
-    }
-
-    let query = supabase
-      .from('documents')
-      .select('id, document_no, job_no, job_status, device_type, device_specs, job_problem, job_accessories, estimated_days, job_ready_at, job_completed_at, external_document_no, document_type, status, total_amount, paid_amount, balance_amount, currency, document_date, created_at, shipping_method, expected_arrival_date, linked_document_id, supplier_id, customer_id, payment_method_id, notes, order_source, order_taken_by, created_by_staff_id, updated_by_staff_id, recipient_name, delivery_phone, delivery_address, delivery_service, tracking_number, delivery_charge, delivery_charge_paid, delivery_fee_mode, cod_collect_amount, cod_received_amount, cod_stock_reserved, reservation_stock_reserved, dispatched_at, delivered_at, settled_at, returned_at, return_reason, unconfirmed_payments, unconfirmed_header, confirmed_at')
-      .neq('document_type', 'cod_order')
-      .order('created_at', { ascending: false })
-      .limit(250);
-
-    if (matchingDocumentIds) query = query.in('id', matchingDocumentIds);
-    if (filters.type) query = query.eq('document_type', filters.type);
-    if (filters.number) {
-      const cleanNumber = filters.number.replace(/[,%()]/g, ' ').trim();
-      query = query.or(`document_no.ilike.%${cleanNumber}%,job_no.ilike.%${cleanNumber}%`);
-    }
-    if (filters.periodFrom) query = query.gte('document_date', businessDayStart(filters.periodFrom).toISOString());
-    if (filters.periodTo) query = query.lt('document_date', nextBusinessDayStart(filters.periodTo).toISOString());
-
-    const { data, error: docError } = await query;
-    if (docError) {
-      setError(docError.message);
-      return;
-    }
-
-    let filtered = data || [];
-
-    const customerIds = [...new Set(filtered.map((doc) => doc.customer_id).filter(Boolean))];
-    const supplierIds = [...new Set(filtered.map((doc) => doc.supplier_id).filter(Boolean))];
-    const paymentIds = [...new Set(filtered.map((doc) => doc.payment_method_id).filter(Boolean))];
-    const staffIds = [...new Set(filtered.flatMap((doc) => [doc.created_by_staff_id, doc.updated_by_staff_id]).filter(Boolean))];
-    const documentIds = filtered.map((doc) => doc.id);
-
-    const [customerLookupRes, supplierLookupRes, paymentLookupRes, staffLookupRes, flowLookupRes] = await Promise.all([
-      customerIds.length ? supabase.from('customers').select('id, name').in('id', customerIds) : Promise.resolve({ data: [] }),
-      supplierIds.length ? supabase.from('suppliers').select('id, name').in('id', supplierIds) : Promise.resolve({ data: [] }),
-      paymentIds.length ? supabase.from('payment_methods').select('id, name').in('id', paymentIds) : Promise.resolve({ data: [] }),
-      staffIds.length ? supabase.from('staff_directory_v38').select('id, full_name').in('id', staffIds) : Promise.resolve({ data: [] }),
-      documentIds.length ? supabase.from('cashflow_entries').select('document_id, account_name, payment_method_id, payment_methods(name)').in('document_id', documentIds).order('created_at', { ascending: true }) : Promise.resolve({ data: [] })
-    ]);
-
-    const customerMap = new Map((customerLookupRes.data || []).map((row) => [row.id, row.name]));
-    const supplierMap = new Map((supplierLookupRes.data || []).map((row) => [row.id, row.name]));
-    const paymentMap = new Map((paymentLookupRes.data || []).map((row) => [row.id, row.name]));
-    const staffMap = new Map((staffLookupRes.data || []).map((row) => [row.id, row.full_name]));
-    const documentPaymentMap = new Map();
-    for (const flow of flowLookupRes.data || []) {
-      const label = flow.payment_methods?.name || flow.account_name || '';
-      if (!label) continue;
-      const names = documentPaymentMap.get(flow.document_id) || [];
-      if (!names.includes(label)) names.push(label);
-      documentPaymentMap.set(flow.document_id, names);
-    }
-
-    filtered = filtered.map((doc) => ({
-      ...doc,
-      party_name: customerMap.get(doc.customer_id) || supplierMap.get(doc.supplier_id) || doc.recipient_name || '',
-      payment_method_name: (documentPaymentMap.get(doc.id) || []).join(', ') || paymentMap.get(doc.payment_method_id) || '',
-      user_name: staffMap.get(doc.created_by_staff_id) || '',
-      updated_by_name: staffMap.get(doc.updated_by_staff_id) || ''
-    }));
-
-    if (filters.customer.trim()) {
-      const key = filters.customer.trim().toLowerCase();
-      filtered = filtered.filter((doc) => (doc.party_name || '').toLowerCase().includes(key));
-    }
-    if (filters.paid) {
-      filtered = filtered.filter((doc) => {
-        const paidStatus = paidStatusLabel(doc).toLowerCase();
-        return paidStatus === filters.paid;
-      });
-    }
-    if (filters.user.trim()) {
-      const userKey = filters.user.trim().toLowerCase();
-      filtered = filtered.filter((doc) => `${doc.user_name || ''} ${doc.updated_by_name || ''}`.toLowerCase().includes(userKey));
-    }
-
-    setDocuments(filtered);
-    if (preserveSelection) {
-      setSelected((current) => current ? filtered.find((row) => row.id === current.id) || null : null);
-      setItems((current) => selected?.id && filtered.some((row) => row.id === selected.id) ? current : []);
-    } else {
-      setSelected(null);
-      setItems([]);
+    } catch (loadError) {
+      if (request.isCurrent()) setError(loadError.message || String(loadError));
+    } finally {
+      if (request.isCurrent()) setDocumentsLoading(false);
     }
   }
 
@@ -4729,15 +4742,17 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
           <input type="date" value={filters.periodTo} onChange={(e) => setFilters({ ...filters, periodTo: e.target.value })} />
         </label>}
         <div className="filter-actions">
-          <button className="primary-button" onClick={loadDocuments}>Refresh</button>
+          <button className="primary-button" disabled={documentsLoading} onClick={() => loadDocuments()}>Refresh</button>
           <button className="secondary-button" onClick={() => setFilters({ product: '', customer: '', number: '', user: '', type: '', paid: '', datePreset: 'all', periodFrom: '', periodTo: '' })}>Clear</button>
         </div>
       </div>
 
       {message && <div className="notice">{message}</div>}
       {error && <div className="error-box">{error}</div>}
+      {documentsLoading && <div className="documents-list-status" role="status">Loading documents…</div>}
       <SplitTables
         titleA={`Documents (${documents.length})`}
+        footerA={hasMoreDocuments && <div className="documents-list-pagination"><button className="secondary-button" disabled={documentsLoading} onClick={() => loadDocuments(true, true)}>{documentsLoading ? 'Loading…' : 'Load older documents'}</button></div>}
         tableA={
           <table className="documents-main-table">
             <thead>
@@ -4779,7 +4794,7 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
                   </tr>
                 );
               })}
-              {documents.length === 0 && <EmptyRow colSpan={10} text="No documents found." />}
+              {documents.length === 0 && <EmptyRow colSpan={10} text={documentsLoading ? 'Loading documents…' : 'No documents found.'} />}
             </tbody>
           </table>
         }
@@ -13821,12 +13836,13 @@ function FilterInput({ label, value, onChange, placeholder = '' }) {
   );
 }
 
-function SplitTables({ titleA, tableA, titleB, tableB }) {
+function SplitTables({ titleA, tableA, footerA = null, titleB, tableB }) {
   return (
     <div className="split-tables">
       <div className="split-panel">
         <h3>{titleA}</h3>
         <div className="table-wrap large-table">{tableA}</div>
+        {footerA}
       </div>
       <div className="split-divider">•••</div>
       <div className="split-panel">

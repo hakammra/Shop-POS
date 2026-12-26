@@ -670,6 +670,15 @@ Every one of the 16 differences in the owner's CSV equals its original opening a
 - Validation: production build passed; the combined ordinary/SQL run passed 86 checks, followed by 18 passing party-history checks after adding backup/restore coverage (including the two new backup cases). The 16-profile import replay was rerun successfully against the final SQL. Desktop/mobile preview and rendered PDF show a clean opening row, correct PC Nation LKR 26,250, no false warning, and no invoice action on the opening row. No live migration, registration, commit or deployment was performed in this task.
 - These changes are prepared locally for owner deployment. The next unused migration number is 096; re-check before using it.
 
+## 21. Documents party filtering and mobile clipping
+
+- The Documents list previously loaded the newest 250 shop-wide documents, enriched party names, then filtered by the customer/supplier text. **All** could show only a recent matching bill while a narrower type filter exposed older ones.
+- `src/lib/documentSearch.js` resolves matching customer and legacy supplier IDs and applies the party scope in the database before pagination. It preserves unlinked recipient-name searches, product/document-number/type/date scope, and RLS. Name patterns escape wildcards and raw PostgREST OR values are quoted. Stable ordering is `created_at DESC, id DESC`.
+- `DocumentsPage` loads 250-row pages with **Load older documents**, retains selection when appending, and cancels/ignores obsolete requests during filtering, lookups and unmount. Paid status and creator/updater text remain client-side filters within the fetched scope; users can load older pages. Product matching retains the existing 1,000-item lookup limit.
+- Mobile toolbar/tab sticky offsets inside the overflow container caused an initial blank gap and overlap. The action toolbar, tabs and quick filters now use normal vertical flow, retaining horizontal button scrolling. Quick filters also allow vertical page swipes.
+- No migration, financial rewrite or Edge Function change. Deploy the frontend and refresh the POS. Keep pre-existing private maintenance scripts out of Git.
+- Verification: all 46 ordinary Node tests pass, including six document-search regression cases; the production build and whitespace checks pass. An isolated browser preview of the actual Documents component verified 350 unrelated newer records cannot hide older customer/supplier matches, loading all 276 matching sample rows, Sales/All switching, supplier-only lookup, clearing filters, and full tab/filter heights at 390px and 320px phone widths. No preview console errors; no live shop data was read or changed.
+
 ## Appendix: Retail SQL filenames at handover
 
 The following index is a filename inventory, **not** a command to execute every script. Inspect dependencies and the installed schema first.

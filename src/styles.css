@@ -208,7 +208,7 @@ label input, label select, label textarea { margin-top: 6px; }
     overflow-x: auto;
     overflow-y: hidden;
     overscroll-behavior-x: contain;
-    touch-action: pan-x;
+    touch-action: auto;
     -webkit-overflow-scrolling: touch;
   }
   .quick-supplier-grid { grid-template-columns: 1fr; }
@@ -544,6 +544,8 @@ label input, label select, label textarea { margin-top: 6px; }
 
 /* Keep the long Documents action list inside its own horizontal scroller. */
 .documents-screen { min-width: 0; max-width: 100%; overflow-x: hidden; }
+.documents-list-status { padding: 8px 10px; color: var(--muted); font-size: 13px; }
+.documents-list-pagination { padding: 10px; }
 .documents-toolbar-shell {
   position: relative;
   min-width: 0;
@@ -5479,8 +5481,8 @@ body.pos-resizing {
   th, td { padding: 9px 8px; }
 
   .document-form-panel { margin: 8px 0; padding: 11px; }
-  .document-tabbar { position: sticky; top: 120px; z-index: 20; padding-left: 7px; }
-  .document-tab { min-width: 124px; min-height: 42px; padding: 8px 10px; }
+  .document-tabbar { position: relative; top: auto; padding-left: 7px; }
+  .document-tab { flex: 0 0 auto; min-width: 124px; min-height: 42px; padding: 8px 10px; white-space: nowrap; }
   .purchase-form-grid, .trade-in-form-grid, .quotation-form-grid, .cod-header-grid { grid-template-columns: 1fr; gap: 10px; }
   .document-edit-layout { min-height: 0; margin: 10px 0; }
   .document-product-tree-panel { max-height: 285px; }
@@ -6248,7 +6250,9 @@ body.pos-resizing {
 @media (max-width: 760px) {
   .pos-unconfirmed-toggle { width: 36px; min-height: 32px; justify-content: center; padding: 5px; }
   .pos-unconfirmed-label { display: none; }
-  .documents-toolbar-shell { position: sticky; top: 60px; z-index: 25; gap: 5px; padding: 7px 8px; }
+  /* These rows share the page's vertical flow. Independent sticky offsets
+     inside the overflow container left a gap and covered the tabs/filters. */
+  .documents-toolbar-shell { position: relative; top: auto; z-index: 25; gap: 5px; padding: 7px 8px; }
   .documents-add-menu-wrap { flex-basis: 72px; }
   .documents-add-menu-wrap > .toolbar-button,
   .documents-action-toolbar > .toolbar-button {

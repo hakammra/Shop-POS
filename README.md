@@ -174,6 +174,12 @@ The reset requires the exact phrase `RESET SHOP DATA` and creates a manual safet
 
 Uploaded storefront image files are retained in Supabase Storage so the safety backup can restore their product links. Remove orphaned files separately only after the reset has been checked and the safety backup is no longer needed.
 
+## Documents filters and mobile layout
+
+Customer / Supplier now scopes the Documents database query before its 250-row page. **All** includes matching sales, purchases and other document types, with **Load older documents** for additional matching rows. Both customer profiles and legacy supplier records are searched, and older responses cannot replace the current filters. No SQL or Edge Function deployment is needed; deploy the frontend and refresh the POS. Mobile action buttons, document tabs and quick filters share normal page flow so fixed sticky offsets cannot leave a gap or cover the next row. Both button rows retain horizontal scrolling.
+
+Regression checks: `node --test tests/documentSearch.test.mjs tests/catalogSearch.test.mjs`.
+
 ## Aronium data import
 
 The Products page accepts Aronium's product CSV directly, including its group hierarchy, SKU, cost, markup, selling price, enabled/service flags and quantity. With **Import stock quantity** enabled, negative opening quantities are changed to zero. The Stock page also accepts Aronium's stock-report workbook through **Import Stock** and matches rows by product code.
