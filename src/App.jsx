@@ -6,10 +6,11 @@ import PosSaveDialog from './components/PosSaveDialog';
 import CustomerPicker from './components/CustomerPicker';
 import PaymentAccountLedger from './components/PaymentAccountLedger';
 import ServerTimeGate from './components/ServerTimeGate';
+import DesktopOfflineTill, { OfflineTillPin, isDesktopConnectionError } from './components/DesktopOfflineTill';
 import { BUSINESS_TIME_ZONE, businessNow, businessDateInput, businessCalendarDate, businessDayStart, nextBusinessDayStart, todayInputDate } from './lib/businessClock';
 import { createLatestRequest } from './lib/catalogSearch';
 import { loadDocumentPage } from './lib/documentSearch';
-import { buildPeriodCashflowLedger, isManualCashflowDocument } from './lib/cashflowLedger';
+import { buildPeriodCashflowLedger, cashflowDateLabel, cashflowDirectionLabel, isManualCashflowDocument, loadCashflowPeriod, summarizeCashflow } from './lib/cashflowLedger';
 import { supabase } from './lib/supabaseClient';
 import { createPartyTransactionHistoryPdf } from './lib/partyTransactionHistoryPdf';
 import { fetchPartyHistory, fetchCompletePartyHistory } from './lib/partyHistory';
@@ -18,6 +19,7 @@ import { BALANCE_APPLIED_KEY, UNPAID_BALANCE_KEY, buildPaymentAllocationRows, si
 import { buildBalancePaymentRows } from './lib/balancePaymentReport';
 import { buildProfitMarginSummary } from './lib/profitMarginReport';
 import { applyPostingCosts, productIdsNeedingCostRefresh } from './lib/saleCostSnapshots';
+import { localCashReceipt, offlineCashBasket } from './lib/desktopOfflineSale';
 import * as XLSX from 'xlsx';
 import Storefront from './Storefront';
 
@@ -637,10 +639,14 @@ export default function App() {
   if (pathname === '/store' || pathname.startsWith('/store/')) {
     return <Storefront adminMode={pathname === '/store/admin' || pathname.startsWith('/store/admin/')} />;
   }
+  if (window.offlineTill) {
+    return <DesktopOfflineTill>{(desktop) => <PosApplication desktop={desktop} />}</DesktopOfflineTill>;
+  }
   return <ServerTimeGate><PosApplication /></ServerTimeGate>;
 }
 
-function PosApplication() {
+function PosApplication({ desktop } = {}) {
+  const desktopLockPendingKey = 'shop_pos_desktop_lock_pending';
   const [session, setSession] = useState(null);
   const [activePage, setActivePage] = useState('pos');
   const [loadingSession, setLoadingSession] = useState(true);
@@ -656,7 +662,21 @@ function PosApplication() {
   const [assistantDocumentTarget, setAssistantDocumentTarget] = useState(null);
   const [customerDocumentTarget, setCustomerDocumentTarget] = useState(null);
   const [customerProfileTarget, setCustomerProfileTarget] = useState(null);
+  const [showDesktopSignIn, setShowDesktopSignIn] = useState(false);
   const deviceToken = useMemo(() => getOrCreateDeviceToken(), []);
+  const setDesktopStaff = desktop?.setStaff;
+  const desktopConnected = desktop?.connected;
+  const onlineAccess = (!desktop || desktopConnected === true) && session && securityState?.device_trusted && activeStaff;
+  const offlineAccess = desktop?.state?.unlocked && !onlineAccess && (!showDesktopSignIn || !desktopConnected)
+    && (!activeStaff || activeStaff.id === desktop.state.operator);
+  const workspaceStaff = offlineAccess
+    ? { id: desktop.state.operator, full_name: 'Offline checkout', role: 'offline', permissions: { pos_sales: true, void_sales: true } }
+    : activeStaff;
+  const workspacePage = offlineAccess ? 'pos' : activePage;
+
+  useEffect(() => {
+    setDesktopStaff?.(session?.user?.id && securityState?.device_trusted ? activeStaff : null);
+  }, [setDesktopStaff, session?.user?.id, securityState?.device_trusted, activeStaff]);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data }) => {
@@ -672,16 +692,30 @@ function PosApplication() {
   }, []);
 
   async function loadSecurityState() {
-    if (!session?.user?.id) return;
+    if (!session?.user?.id || (desktop && !desktopConnected)) return;
     setSecurityLoading(true);
     setSecurityError('');
-    const { data, error } = await supabase.rpc('get_pos_security_state_v38', { p_device_token: deviceToken });
+    if (desktop && window.localStorage.getItem(desktopLockPendingKey)) {
+      const { error: lockError } = await supabase.rpc('lock_pos_staff_session_v38').abortSignal(AbortSignal.timeout(5000));
+      if (lockError) {
+        setSecurityLoading(false);
+        setSecurityError('Could not finish locking the previous Retail session. Retry when connected.');
+        return;
+      }
+      window.localStorage.removeItem(desktopLockPendingKey);
+    }
+    const request = supabase.rpc('get_pos_security_state_v38', { p_device_token: deviceToken });
+    const { data, error } = await (desktop ? request.abortSignal(AbortSignal.timeout(5000)) : request);
     setSecurityLoading(false);
     if (error) {
-      setSecurityError(`${error.message}. Run Supabase migrations 038 and 039.`);
+      setSecurityError(desktop && isDesktopConnectionError(error) ? 'Could not reach Retail. Retry when connected.' : `${error.message}. Run Supabase migrations 038 and 039.`);
       setSecurityState(null);
       setActiveStaff(null);
       return;
+    }
+    if (desktop && window.localStorage.getItem(desktopLockPendingKey)) return;
+    if (desktop && data?.active_staff?.id && desktop.state?.operator && desktop.state.operator !== data.active_staff.id) {
+      await desktop.lock();
     }
     setSecurityState(data || {});
     if (!activeStaff && data?.active_staff) resetEmptyPosDraftCustomers();
@@ -696,7 +730,7 @@ function PosApplication() {
       return;
     }
     loadSecurityState();
-  }, [session?.user?.id]);
+  }, [session?.user?.id, desktopConnected]);
 
   useEffect(() => {
     if (!session?.user?.id) { setAppSettings(DEFAULT_APP_SETTINGS); return; }
@@ -718,13 +752,25 @@ function PosApplication() {
   }, [session?.user?.id]);
 
   async function lockPos() {
+    if (desktop) {
+      if (activeStaff) window.localStorage.setItem(desktopLockPendingKey, '1');
+      setActiveStaff(null);
+      setSecurityState((current) => ({ ...(current || {}), active_staff: null }));
+      await desktop.lock();
+      if (desktopConnected) {
+        const { error } = await supabase.rpc('lock_pos_staff_session_v38').abortSignal(AbortSignal.timeout(5000));
+        if (!error) window.localStorage.removeItem(desktopLockPendingKey);
+      }
+      return;
+    }
     await supabase.rpc('lock_pos_staff_session_v38');
     setActiveStaff(null);
     setSecurityState((current) => ({ ...(current || {}), active_staff: null }));
   }
 
   async function logoutDevice() {
-    await supabase.rpc('lock_pos_staff_session_v38');
+    if (desktop) await lockPos();
+    else await supabase.rpc('lock_pos_staff_session_v38');
     await supabase.auth.signOut({ scope: 'local' });
   }
 
@@ -737,10 +783,10 @@ function PosApplication() {
 
     const registerActivity = () => {
       lastActivityAt = Date.now();
-      if (Date.now() - lastServerTouchAt >= 45000) {
+      if ((!desktop || desktopConnected) && Date.now() - lastServerTouchAt >= 45000) {
         lastServerTouchAt = Date.now();
         supabase.rpc('touch_pos_staff_session_v38').then(({ error }) => {
-          if (error && !lockStarted) {
+          if (error && !lockStarted && !(desktop && isDesktopConnectionError(error))) {
             lockStarted = true;
             setActiveStaff(null);
             setSecurityState((current) => ({ ...(current || {}), active_staff: null }));
@@ -764,7 +810,7 @@ function PosApplication() {
       window.removeEventListener('keydown', registerActivity);
       window.removeEventListener('touchstart', registerActivity);
     };
-  }, [activeStaff?.id, securityState?.auto_lock_minutes]);
+  }, [activeStaff?.id, securityState?.auto_lock_minutes, desktopConnected]);
 
   useEffect(() => {
     if (!session?.user?.id || !activeStaff?.id) return undefined;
@@ -789,26 +835,26 @@ function PosApplication() {
   }, [session?.user?.id, activeStaff?.id]);
 
   const visibleNavItems = useMemo(() => NAV_ITEMS.filter((item) => (
-    item.adminOnly ? activeStaff?.role === 'admin' : staffCan(activeStaff, item.permission)
-  )), [activeStaff]);
+    item.adminOnly ? workspaceStaff?.role === 'admin' : staffCan(workspaceStaff, item.permission)
+  )), [workspaceStaff]);
 
   useEffect(() => {
     if (!activeStaff || !visibleNavItems.length) return;
     if (!visibleNavItems.some((item) => item.key === activePage)) setActivePage(visibleNavItems[0].key);
   }, [activeStaff?.id, visibleNavItems.map((item) => item.key).join('|')]);
 
-  const currentPage = visibleNavItems.find((item) => item.key === activePage) || visibleNavItems[0] || NAV_ITEMS[0];
+  const currentPage = visibleNavItems.find((item) => item.key === workspacePage) || visibleNavItems[0] || NAV_ITEMS[0];
   const mobileQuickNav = visibleNavItems.filter((item) => ['pos', 'documents', 'cod_orders', 'jobs'].includes(item.key));
 
   useEffect(() => {
-    const posIsActive = activePage === 'pos';
+    const posIsActive = workspacePage === 'pos';
     document.documentElement.classList.toggle('pos-page-active', posIsActive);
     document.body.classList.toggle('pos-page-active', posIsActive);
     return () => {
       document.documentElement.classList.remove('pos-page-active');
       document.body.classList.remove('pos-page-active');
     };
-  }, [activePage]);
+  }, [workspacePage]);
 
   useEffect(() => {
     document.body.classList.toggle('mobile-navigation-open', sidebarOpen);
@@ -844,11 +890,24 @@ function PosApplication() {
     setAssistantDrawerOpen(true);
   }
 
-  if (loadingSession) return <FullScreenMessage title="Loading" message="Checking login session..." />;
-  if (!session) return <AuthScreen />;
-  if (securityLoading && !securityState) return <FullScreenMessage title="Security" message="Checking this device..." />;
-  if (securityError) return <SecurityLoadError message={securityError} onRetry={loadSecurityState} onLogout={() => supabase.auth.signOut({ scope: 'local' })} />;
-  if (!securityState?.device_trusted || !activeStaff) {
+  if (desktop && !onlineAccess && !offlineAccess && (!desktopConnected || (desktop.state?.configured && !showDesktopSignIn))) {
+    return <div className="security-screen"><div className="security-card">
+      {desktop.state?.configured && !desktop.state.blocked
+        ? <OfflineTillPin title="Unlock POS" label="Offline PIN" onSubmit={desktop.unlock}>
+            <p>{desktopConnected ? 'Unlock this PC for cash checkout or sign in to Retail to sync.' : 'Retail is unreachable. Unlock this PC to continue taking cash.'}</p>
+          </OfflineTillPin>
+        : <><h1>{desktop.checking ? 'Connecting to Retail…' : 'Offline checkout unavailable'}</h1>
+          <p>{desktop.state?.blocked || 'Connect to Retail and prepare this PC once to take cash sales offline.'}</p></>}
+      {desktop.error && <div className="error-box" role="alert">{desktop.error}</div>}
+      {desktopConnected && <button className="secondary-button" onClick={() => setShowDesktopSignIn(true)}>Sign in to Retail</button>}
+      {!desktopConnected && !desktop.checking && <button className="secondary-button" onClick={desktop.checkConnection}>Check connection</button>}
+    </div></div>;
+  }
+  if (!offlineAccess && loadingSession) return <FullScreenMessage title="Loading" message="Checking login session..." />;
+  if (!offlineAccess && !session) return <AuthScreen />;
+  if (!offlineAccess && securityLoading && !securityState) return <FullScreenMessage title="Security" message="Checking this device..." />;
+  if (!offlineAccess && securityError) return <SecurityLoadError message={securityError} onRetry={loadSecurityState} onLogout={logoutDevice} />;
+  if (!offlineAccess && (!securityState?.device_trusted || !activeStaff)) {
     return (
       <PosSecurityGate
         session={session}
@@ -884,7 +943,7 @@ function PosApplication() {
             <div className="nav-entry" key={item.key}>
               {(index === 0 || visibleNavItems[index - 1].group !== item.group) && <div className="nav-section-label">{item.group}</div>}
               <button
-                className={activePage === item.key ? 'nav-item active' : 'nav-item'}
+                className={workspacePage === item.key ? 'nav-item active' : 'nav-item'}
                 title={sidebarCollapsed ? item.label : undefined}
                 aria-label={sidebarCollapsed ? item.label : undefined}
                 onClick={() => {
@@ -907,14 +966,14 @@ function PosApplication() {
           <button className="mobile-menu always-show" title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>☰</button>
           <div>
             <h2>{currentPage.label}</h2>
-            <p>Trusted device</p>
+            <p>{offlineAccess ? 'Cash checkout on this PC' : 'Trusted device'}</p>
           </div>
           <div className="topbar-session-actions">
-            <div className="active-operator-badge" title={`${activeStaff.full_name} · ${activeStaff.role === 'admin' ? 'Admin' : 'Staff'} active`}><span className="operator-dot" /><span className="topbar-control-icon"><NavigationIcon name="user" /></span><div><strong>{activeStaff.full_name}</strong><small>{activeStaff.role === 'admin' ? 'Admin' : 'Staff'} active</small></div></div>
+            <div className="active-operator-badge" title={offlineAccess ? 'Offline cash checkout' : `${workspaceStaff.full_name} · ${workspaceStaff.role === 'admin' ? 'Admin' : 'Staff'} active`}><span className="operator-dot" /><span className="topbar-control-icon"><NavigationIcon name="user" /></span><div><strong>{workspaceStaff.full_name}</strong><small>{offlineAccess ? 'Local access' : `${workspaceStaff.role === 'admin' ? 'Admin' : 'Staff'} active`}</small></div></div>
             <button className="secondary-button topbar-lock-button" aria-label="Lock or switch user" title="Lock / Switch" onClick={lockPos}><span className="topbar-control-icon"><NavigationIcon name="switch" /></span><span className="topbar-control-label">Lock / Switch</span></button>
-            <button className="secondary-button topbar-logout-button" aria-label="Logout device" title="Logout Device" onClick={logoutDevice}><span className="topbar-control-icon"><NavigationIcon name="logout" /></span><span className="topbar-control-label">Logout Device</span></button>
-            {activePage === 'pos' && <a className="secondary-button topbar-store-button" href="/store" target="_blank" rel="noreferrer" aria-label="Open online store" title="Open Online Store"><NavigationIcon name="store" /></a>}
-            {staffCan(activeStaff, 'use_ai_assistant') && <button
+            {!offlineAccess && <button className="secondary-button topbar-logout-button" aria-label="Logout device" title="Logout Device" onClick={logoutDevice}><span className="topbar-control-icon"><NavigationIcon name="logout" /></span><span className="topbar-control-label">Logout Device</span></button>}
+            {!offlineAccess && activePage === 'pos' && <a className="secondary-button topbar-store-button" href="/store" target="_blank" rel="noreferrer" aria-label="Open online store" title="Open Online Store"><NavigationIcon name="store" /></a>}
+            {staffCan(workspaceStaff, 'use_ai_assistant') && <button
               type="button"
               className={activePage === 'tech_assistant' || assistantDrawerOpen ? 'assistant-header-button active' : 'assistant-header-button'}
               aria-label={activePage === 'tech_assistant' ? 'Tech Assistant page is open' : assistantDrawerOpen ? 'Hide Tech Assistant panel' : 'Show Tech Assistant panel'}
@@ -929,7 +988,8 @@ function PosApplication() {
           </div>
         </header>
 
-        {activePage === 'pos' && <POSScreen permissions={activeStaff.permissions || {}} isAdmin={activeStaff.role === 'admin'} appSettings={appSettings} onOpenCustomerDocuments={(customer) => { setCustomerDocumentTarget({ ...customer, nonce: Date.now() }); setActivePage('documents'); }} onOpenCustomerProfile={(customer) => { setCustomerProfileTarget({ ...customer, nonce: Date.now() }); setActivePage('customers_suppliers'); }} />}
+        {workspacePage === 'pos' && <POSScreen permissions={workspaceStaff.permissions || {}} isAdmin={workspaceStaff.role === 'admin'} appSettings={appSettings} desktop={desktop} offline={offlineAccess} onDesktopSignIn={() => setShowDesktopSignIn(true)} onOpenCustomerDocuments={(customer) => { setCustomerDocumentTarget({ ...customer, nonce: Date.now() }); setActivePage('documents'); }} onOpenCustomerProfile={(customer) => { setCustomerProfileTarget({ ...customer, nonce: Date.now() }); setActivePage('customers_suppliers'); }} />}
+        {!offlineAccess && <>
         {activePage === 'dashboard' && <Dashboard onNavigate={setActivePage} canViewOnlineOrders={staffCan(activeStaff, 'manage_online_orders')} />}
         {activePage === 'documents' && <DocumentsPage permissions={activeStaff.permissions || {}} isAdmin={activeStaff.role === 'admin'} assistantTarget={assistantDocumentTarget} customerTarget={customerDocumentTarget} onCustomerTargetHandled={() => setCustomerDocumentTarget(null)} onOpenPOS={() => setActivePage('pos')} onOpenParties={() => setActivePage('customers_suppliers')} onOpenCashflow={() => setActivePage('cashflow')} onOpenJobs={() => setActivePage('jobs')} />}
         {activePage === 'cod_orders' && <CodOrdersPage />}
@@ -963,8 +1023,9 @@ function PosApplication() {
             onOpenDocument={(document) => { setAssistantDocumentTarget({ ...document, nonce: Date.now() }); closeAssistantDrawer(); setActivePage('documents'); }}
           />
         </div>}
+        </>}
         <nav className="mobile-bottom-navigation" aria-label="Quick navigation">
-          {mobileQuickNav.map((item) => <button type="button" key={item.key} className={activePage === item.key ? 'active' : ''} onClick={() => { setActivePage(item.key); setSidebarOpen(false); }}><span><NavigationIcon name={item.icon} fallback={item.icon} /></span><strong>{item.label === 'Delivery Orders' ? 'Delivery' : item.label === 'Jobs & Repairs' ? 'Jobs' : item.label}</strong></button>)}
+          {mobileQuickNav.map((item) => <button type="button" key={item.key} className={workspacePage === item.key ? 'active' : ''} onClick={() => { setActivePage(item.key); setSidebarOpen(false); }}><span><NavigationIcon name={item.icon} fallback={item.icon} /></span><strong>{item.label === 'Delivery Orders' ? 'Delivery' : item.label === 'Jobs & Repairs' ? 'Jobs' : item.label}</strong></button>)}
           <button type="button" onClick={() => setSidebarOpen(true)}><span>+</span><strong>More</strong></button>
         </nav>
       </main>
@@ -1511,9 +1572,9 @@ function TechAssistantPage({ onOpenProduct, onOpenDocument, onClose, drawerMode 
 
 
 
-function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_APP_SETTINGS, onOpenCustomerDocuments, onOpenCustomerProfile } = {}) {
+function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_APP_SETTINGS, desktop, offline = false, onDesktopSignIn, onOpenCustomerDocuments, onOpenCustomerProfile } = {}) {
   const can = (permission) => isAdmin || permissions?.[permission] === true;
-  const allowNegativeStock = appSettings.allow_negative_pos_stock === true;
+  const allowNegativeStock = !offline && appSettings.allow_negative_pos_stock === true;
   const savedBills = safeReadJson(POS_DRAFTS_KEY, null);
   const initialBills = Array.isArray(savedBills?.bills) && savedBills.bills.length
     ? savedBills.bills.map((bill) => ({ ...bill, unconfirmedMode: Boolean(bill.editUnconfirmedId) }))
@@ -1532,17 +1593,29 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   const [savedInvoiceReceipt, setSavedInvoiceReceipt] = useState(null);
   const [categories, setCategories] = useState([]);
   const [posCategoryId, setPosCategoryId] = useState(savedBills?.posCategoryId || 'root');
-  const { rows: products, loading: productsLoading, error: productSearchError, reload: loadProducts } = useCatalogSearch({
+  const { rows: onlineProducts, loading: productsLoading, error: productSearchError, reload: loadProducts } = useCatalogSearch({
     query: search,
-    enabled: posCategoryId !== 'assemblies' && (Boolean(search.trim()) || posCategoryId !== 'root'),
+    enabled: !offline && posCategoryId !== 'assemblies' && (Boolean(search.trim()) || posCategoryId !== 'root'),
     scope: posCategoryId === 'wholesale-catalog' ? 'wholesale' : posCategoryId === 'consignment-catalog' ? 'consignment' : 'all',
     categoryIds: !search.trim() && !['root', 'assemblies', 'wholesale-catalog', 'consignment-catalog', 'uncategorized'].includes(posCategoryId) ? [posCategoryId] : null,
     uncategorized: !search.trim() && posCategoryId === 'uncategorized', limit: 1000
   });
+  const cachedProducts = desktop?.state?.products;
+  const reportDesktopOffline = desktop?.reportOffline;
+  const products = useMemo(() => offline ? rankProductSearchResults((cachedProducts || []).map((product) => ({
+    product_id: product.id, item_code: product.code, name: product.name, barcode: product.barcode,
+    selling_price: product.cents / 100, available_qty: product.qty, track_inventory: true, inventory_ownership: 'owned'
+  })), search).slice(0, 1000) : onlineProducts, [offline, cachedProducts, onlineProducts, search]);
+  useEffect(() => {
+    if (!offline && productSearchError && isDesktopConnectionError(productSearchError)) reportDesktopOffline?.();
+  }, [offline, productSearchError, reportDesktopOffline]);
   const [customers, setCustomers] = useState([]);
   const [paymentMethods, setPaymentMethods] = useState([]);
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState(false);
+  const saveInProgress = useRef(false);
+  const [showDesktopSetup, setShowDesktopSetup] = useState(false);
+  const [localReceipts, setLocalReceipts] = useState(null);
   const [showCustomerPanel, setShowCustomerPanel] = useState(false);
   const [showPaymentPanel, setShowPaymentPanel] = useState(false);
   const [paymentDraft, setPaymentDraft] = useState([]);
@@ -1580,7 +1653,12 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
 
   const activeBill = bills.find((bill) => bill.id === activeBillId) || bills[0] || emptyBill();
   const selectedCustomer = customers.find((row) => row.id === activeBill.customerId);
-  const visiblePaymentMethods = sortPaymentMethods(paymentMethods
+  const localCashId = desktop?.state?.cash;
+  const cashName = paymentMethods.find((method) => method.id === localCashId)?.name || 'Cash';
+  const availablePaymentMethods = offline
+    ? [{ id: localCashId, name: cashName, is_paid_method: true, affects_cashflow: true }]
+    : paymentMethods;
+  const visiblePaymentMethods = sortPaymentMethods(availablePaymentMethods
     .filter((method) => (
       !method.name.toLowerCase().includes('store credit')
       && (selectedCustomer || method.is_paid_method !== false)
@@ -1649,6 +1727,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   }, [posCategoryId, currentCategory, categories]);
 
   useEffect(() => {
+    if (offline) return;
     loadCategories();
     loadPosAssemblies();
     loadWholesaleProductCount();
@@ -1657,7 +1736,19 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
     loadPaymentMethods();
     fetchCompanySettings().then(setCompanySettings).catch(() => {});
     refreshWholesaleCatalog({ silent: true, onlyIfStale: true });
-  }, []);
+  }, [offline]);
+
+  useEffect(() => {
+    if (!offline) return;
+    setShowCustomerPanel(false);
+    setShowReturnLookup(false);
+    setShowSavedDrafts(false);
+    setShowWholesaleAdmin(false);
+    setAssemblyPreview(null);
+    setSelectedPosProduct(null);
+    setPendingChequePayment(null);
+    setPaymentDraft((lines) => lines.filter((line) => line.paymentMethodId === localCashId));
+  }, [offline, localCashId]);
 
   useRealtimeRefresh(['products', 'stock_balances', 'stock_movements', 'categories', 'product_assemblies', 'product_assembly_items'], () => {
     loadCategories();
@@ -1678,7 +1769,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   useRealtimeRefresh(['company_settings'], () => fetchCompanySettings().then(setCompanySettings).catch(() => {}));
 
   useEffect(() => {
-    if (activeBill.customerId && !customers.some((row) => row.id === activeBill.customerId)) loadCustomers();
+    if (!offline && activeBill.customerId && !customers.some((row) => row.id === activeBill.customerId)) loadCustomers();
   }, [activeBill.customerId]);
 
   useEffect(() => {
@@ -1768,10 +1859,10 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   }, []);
 
   useEffect(() => {
-    if (!showReturnLookup) return undefined;
+    if (offline || !showReturnLookup) return undefined;
     const timeout = setTimeout(() => loadReturnInvoiceOptions(), 180);
     return () => clearTimeout(timeout);
-  }, [showReturnLookup, returnSearch, returnPartyFilter, activeBill.customerId]);
+  }, [offline, showReturnLookup, returnSearch, returnPartyFilter, activeBill.customerId]);
 
   useEffect(() => {
     window.localStorage.setItem(POS_DRAFTS_KEY, JSON.stringify({ bills, activeBillId, posCategoryId }));
@@ -2194,7 +2285,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
     setMessage('');
     setSelectedPosProduct(product);
     setPosProductDraft({ qty: 1, unitPrice: Number(product.selling_price || 0) });
-    loadCustomerPriceHistory(product, selectedCustomer);
+    if (!offline) loadCustomerPriceHistory(product, selectedCustomer);
   }
 
   function addProduct(product, requestedQty = 1, requestedUnitPrice = null) {
@@ -2623,7 +2714,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   }
 
   function openPaymentPanel() {
-    setPaymentDraft(Array.isArray(activeBill.paymentLines) ? activeBill.paymentLines : []);
+    setPaymentDraft(offline ? paymentLines.filter((line) => line.paymentMethodId === localCashId) : paymentLines);
     setLineAmountInput('');
     setShowPaymentPanel(true);
   }
@@ -2806,7 +2897,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   }
 
   async function saveInvoice(paymentLinesOverride = null, options = {}) {
-    if (saving) return;
+    if (saving || saveInProgress.current) return;
     const linesForSave = paymentLinesOverride || paymentLines;
     const isUnconfirmed = options.saveAsDraft === true || activeBill.unconfirmedMode === true;
     const isConfirmingUnconfirmed = !isUnconfirmed && activeBill.sourceDocumentType === 'unconfirmed_sale' && activeBill.sourceDocumentId;
@@ -2858,8 +2949,43 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       document.querySelector('.pos-customer-search-trigger')?.click();
       return;
     }
+    saveInProgress.current = true;
     setSaving(true);
     try {
+    if (desktop?.state?.configured && !isUnconfirmed && !isConfirmingUnconfirmed && !isEditingInvoice) {
+      const booked = await desktop.api.getSale(activeBill.id);
+      const onlineOnly = await desktop.api.wasSentOnline(activeBill.id);
+      const basket = !onlineOnly && !useCreditForSave && desktop.state.unlocked && offlineCashBasket({
+        bill: activeBill, lines: linesForSave, cash: localCashId, products: cachedProducts || [], total
+      });
+      if (booked || basket) {
+        if (!booked) {
+          const minimumProfit = Math.max(numberValue(appSettings.minimum_profit_percent, 5), 0);
+          const belowMinimum = minimumProfit > 0 && activeBill.items.find((item) => (
+            numberValue(item.unitCost) > 0 && numberValue(item.unitPrice) + 0.005 < numberValue(item.unitCost) * (1 + minimumProfit / 100)
+          ));
+          if (belowMinimum) {
+            setMessage(`${belowMinimum.name} is below the minimum selling price. Review the price before taking cash.`);
+            return;
+          }
+        }
+        if (!booked && appSettings.confirm_pos_sale && !window.confirm(`Save this cash sale for ${money(total)}?`)) return;
+        const receipt = booked || await desktop.save(activeBill.id, basket);
+        setSavedInvoiceReceipt(localCashReceipt(receipt, cashName));
+        setMessage(receipt.invoice ? `Invoice saved: ${receipt.invoice.document_no}.` : 'Cash sale saved on this PC. Pending sync.');
+        closeBillById(activeBill.id, true);
+        if (receipt.invoice) loadProducts({ force: true });
+        return;
+      }
+      if (offline && onlineOnly) {
+        setMessage('This bill was already sent to Retail. Check Documents when online before retrying.');
+        return;
+      }
+    }
+    if (offline) {
+      setMessage('Offline checkout requires a new walk-in bill paid in full with Cash, using available shop stock at its saved prices. Other bills can be finished after reconnecting.');
+      return;
+    }
     let postingItems = activeBill.items;
     if (!isUnconfirmed) {
       const productIds = productIdsNeedingCostRefresh(activeBill.items);
@@ -2977,6 +3103,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       : { p_header: payload, p_items: itemsPayload, p_payments: paymentPayload };
     let data;
     let error;
+    if (desktop && !isUnconfirmed && !isConfirmingUnconfirmed && !isEditingInvoice) await desktop.api.markOnline(activeBill.id);
     if (isEditingInvoice && wholesaleEditInfo?.is_wholesale === true) {
       const bridgeResult = await supabase.functions.invoke('retail-wholesale-bridge', {
         body: {
@@ -3065,6 +3192,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       if (!flowRes.error && flowRes.data) savedFlows = flowRes.data;
     }
     setSavedInvoiceReceipt({ document: savedDocument, items: savedItems, flows: savedFlows });
+    if (desktop?.state?.configured && isAdmin) desktop.sync(true);
     setMessage(`${isUnconfirmed ? 'Shared draft saved' : isConfirmingUnconfirmed ? 'Sale confirmed and posted' : isEditingInvoice ? 'Invoice corrected and all effects reapplied' : 'Invoice saved'}: ${data?.document_no || activeBill.documentNo}${activeBill.sourceQuoteNo ? ` from quotation ${activeBill.sourceQuoteNo}` : activeBill.sourceReservationNo ? ` from reservation ${activeBill.sourceReservationNo}` : ''}.`);
     await loadCustomers();
     await loadPosAssemblies();
@@ -3073,6 +3201,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
     } catch (saveError) {
       setMessage(readableError(saveError, 'The document could not be saved. Review its status before retrying.'));
     } finally {
+      saveInProgress.current = false;
       setSaving(false);
     }
   }
@@ -3087,7 +3216,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
     || visiblePaymentMethods.find((method) => method.name.trim().toLowerCase() === 'bank')
     || visiblePaymentMethods.find((method) => method.name.toLowerCase().includes('bank'));
   const configuredQuickMethodIds = Array.isArray(appSettings.pos_quick_payment_method_ids) ? appSettings.pos_quick_payment_method_ids : [];
-  const quickMethods = (configuredQuickMethodIds.length
+  const quickMethods = (offline ? visiblePaymentMethods : configuredQuickMethodIds.length
     ? configuredQuickMethodIds.map((id) => visiblePaymentMethods.find((method) => method.id === id))
     : [paymentMethodByName('Cash'), primaryBankMethod, paymentMethodByName('Credit')])
     .filter((method, index, rows) => method && rows.findIndex((row) => row?.id === method.id) === index);
@@ -3106,12 +3235,28 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
   const modalNet = paymentNetForBalance(paymentDraft);
   const modalProjectedOutstanding = currentOutstanding + total - modalNet.paidIn + modalNet.refundOut;
   const cleanAssemblySearch = search.trim();
-  const visiblePosAssemblies = posCategoryId !== 'assemblies' && !cleanAssemblySearch
+  const visiblePosAssemblies = offline || (posCategoryId !== 'assemblies' && !cleanAssemblySearch)
     ? []
     : rankProductSearchResults(assemblies, cleanAssemblySearch);
 
   return (
     <section className="page-section pos-page pos-page-v16">
+      {desktop && (desktop.state?.configured ? <div className="desktop-sync-bar">
+        <span role="status">{offline ? `Offline cash checkout · ${desktop.state.shopTime ? new Date(desktop.state.shopTime).toLocaleString('en-LK', { timeZone: BUSINESS_TIME_ZONE }) : ''}`
+          : desktop.state.blocked ? 'Offline checkout needs a refresh' : desktop.state.unlocked ? 'Offline cash checkout ready' : 'Checking offline checkout'}
+          {desktop.state.pending > 0 ? ` · ${desktop.state.pending} pending sync` : ''}</span>
+        {desktop.connected && isAdmin && <button className="secondary-button" disabled={desktop.syncing} onClick={() => desktop.sync(true)}>{desktop.syncing ? 'Syncing…' : 'Sync now'}</button>}
+        {desktop.connected && offline && <button className="secondary-button" onClick={onDesktopSignIn}>Sign in to sync</button>}
+        {desktop.state.unlocked && <button className="secondary-button" onClick={async () => {
+          try { setLocalReceipts(await desktop.api.receipts()); }
+          catch (failure) { setMessage(readableError(failure)); }
+        }}>Local receipts</button>}
+      </div> : isAdmin && desktop.state && <div className="desktop-sync-bar">
+        <span>Prepare this PC once to keep taking cash when Retail is offline.</span>
+        <button className="secondary-button" onClick={() => setShowDesktopSetup(true)}>Set up offline checkout</button>
+      </div>)}
+      {desktop?.state?.issue && <div className="error-box" role="alert">A saved cash bill needs review before the queue can sync. {desktop.state.issue}</div>}
+      {desktop?.error && <div className="error-box" role="alert">{desktop.error}</div>}
       {message && <div className={message.toLowerCase().includes('saved') ? 'notice success' : message.toLowerCase().includes('available stock') || message.toLowerCase().includes('maximum available') || message.toLowerCase().includes('quantity limited') ? 'notice stock-limit-notice' : 'error-box'}>{message}</div>}
 
       <div className="pos-command-bar">
@@ -3121,8 +3266,8 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
             <button className="pos-action" disabled={!can('manage_parties')} title={!can('manage_parties') ? 'Permission required to add customers' : ''} onClick={() => setShowCustomerPanel(!showCustomerPanel)}>♙<span>Customer</span></button>
             <button className="pos-action return-action" disabled={!can('process_returns')} title={!can('process_returns') ? 'Permission required' : ''} onClick={() => { setShowReturnLookup(true); setReturnInvoice(null); setReturnItems([]); setReturnInvoiceMatches([]); setReturnSearch(''); setReturnPartyFilter(activeBill.customerId ? 'eligible' : 'walkin'); }}>↩<span>Return</span></button>
             <button className="pos-action" disabled={!can('create_quotes')} title={!can('create_quotes') ? 'Permission required' : ''} onClick={saveCurrentBillAsQuotation}>Q<span>Quote</span></button>
-            <button className="pos-action pos-drafts-action" onClick={() => loadSavedDrafts(true)} disabled={savedDraftsBusy}>▤<span>Drafts</span></button>
-            <button className="pos-action" onClick={() => saveInvoice(null, { saveAsDraft: saveCommandIsDraft })} disabled={saving} title={saveCommandIsDraft ? 'Save as a shared draft and reserve its stock without posting stock, payments, cashflow, or customer balances' : ''}>✓<span>{saving ? 'Saving...' : saveCommandLabel}</span></button>
+            <button className="pos-action pos-drafts-action" onClick={() => loadSavedDrafts(true)} disabled={offline || savedDraftsBusy}>▤<span>Drafts</span></button>
+            <button className="pos-action" onClick={() => saveInvoice(null, { saveAsDraft: saveCommandIsDraft })} disabled={offline || saving} title={saveCommandIsDraft ? 'Save as a shared draft and reserve its stock without posting stock, payments, cashflow, or customer balances' : ''}>✓<span>{saving ? 'Saving...' : saveCommandLabel}</span></button>
           </div>
         </div>
         <div className="pos-command-group payment-command-group">
@@ -3131,7 +3276,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
             <button className="pos-action green payment-main-action" onClick={() => openPaymentPanel()}>F10<span>Payment</span></button>
             {quickMethods.map((method) => (
               <button key={method.id} className={method.is_paid_method === false ? 'pos-action credit' : 'pos-action pay-quick'} onClick={() => quickPayAndSave(method.name)}>
-                {method.name === 'Cash' ? 'F12' : '✓'}<span>{method.name}</span>
+                {method.name === 'Cash' || method.id === localCashId ? 'F12' : '✓'}<span>{method.name}</span>
               </button>
             ))}
           </div>
@@ -3153,10 +3298,11 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       </div>
 
       <div key={`customer-${activeBill.id}`} className={`pos-customer-strip pos-customer-strip-v16 pos-bill-switch-transition ${activeBill.editInvoiceId ? 'editing-invoice-date' : ''}`}>
-        <label>Invoice No.<input value={activeBill.documentNo || ''} disabled={Boolean(activeBill.editInvoiceId)} title={activeBill.editInvoiceId ? 'The original invoice number is retained during a correction' : ''} placeholder="Assigned on save" onFocus={selectAllText} onChange={(e) => updateActiveBill({ documentNo: e.target.value })} /></label>
+        <label>Invoice No.<input value={activeBill.documentNo || ''} disabled={offline || Boolean(activeBill.editInvoiceId)} title={activeBill.editInvoiceId ? 'The original invoice number is retained during a correction' : ''} placeholder="Assigned on save" onFocus={selectAllText} onChange={(e) => updateActiveBill({ documentNo: e.target.value })} /></label>
         {activeBill.editInvoiceId && <label>Document date<input type="date" max={todayInputDate()} value={activeBill.editInvoiceDocumentDate || todayInputDate()} onChange={(event) => updateActiveBill({ editInvoiceDocumentDate: event.target.value })} /></label>}
         <div className="pos-customer-picker">
-          <CustomerPicker key={activeBill.id} value={activeBill.customerId} customers={customers} onSelect={setCustomer} />
+          {offline ? <span>{activeBill.customerId ? activeBill.customerName || 'Named customer' : 'Walk-in customer'}</span>
+            : <CustomerPicker key={activeBill.id} value={activeBill.customerId} customers={customers} onSelect={setCustomer} />}
           <div className="pos-customer-shortcuts">
             <button
               type="button"
@@ -3174,7 +3320,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
             >Documents</button>
           </div>
         </div>
-        <div className={`customer-balance-chip balance-chip-v16 ${currentOutstanding < 0 ? 'has-credit' : currentOutstanding > 0 ? 'has-due' : ''}`}><strong>{customerBalanceText}</strong><small>Details and credit use are available in F10 Payment.</small></div>
+        <div className={`customer-balance-chip balance-chip-v16 ${currentOutstanding < 0 ? 'has-credit' : currentOutstanding > 0 ? 'has-due' : ''}`}><strong>{customerBalanceText}</strong><small>{offline ? 'Cash payment at saved prices' : 'Details and credit use are available in F10 Payment.'}</small></div>
       </div>
 
       {showCustomerPanel && (
@@ -3282,7 +3428,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
           </div>
 
           <div className="pos-breadcrumbs">
-            {breadcrumb.map((crumb, index) => (
+            {(offline ? [{ id: 'root', name: 'Shop stock' }] : breadcrumb).map((crumb, index) => (
               <button key={crumb.id} onClick={() => { setSearch(''); setPosCategoryId(crumb.id); }}>
                 {index > 0 && <span>›</span>} {crumb.name}
               </button>
@@ -3297,7 +3443,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
             </div>
           )}
 
-          {!search.trim() && (posCategoryId === 'root' || categoryChildren.length > 0) && (
+          {!offline && !search.trim() && (posCategoryId === 'root' || categoryChildren.length > 0) && (
             <div className="pos-category-tiles">
               {posCategoryId !== 'root' && (
                 <button className="pos-category-tile back" onClick={() => setPosCategoryId(currentCategory?.parent_id || 'root')}>← Back</button>
@@ -3341,8 +3487,8 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
               );
             })}
             {!productsLoading && !productSearchError && products.length === 0 && visiblePosAssemblies.length === 0 && search.trim() && <div className="muted-box">No matching products or assemblies.</div>}
-            {!productsLoading && !productSearchError && products.length === 0 && posCategoryId !== 'assemblies' && !search.trim() && categoryChildren.length === 0 && <div className="muted-box">{posCategoryId === 'wholesale-catalog' ? 'No enabled Wholesale Catalog products. Refresh the catalog and try again.' : posCategoryId === 'consignment-catalog' ? 'No active consignment products.' : 'No products inside this category.'}</div>}
-            {posCategoryId === 'assemblies' && !visiblePosAssemblies.length && <div className="muted-box">No active PC assemblies. Create one from Products → PC Assemblies.</div>}
+            {!productsLoading && !productSearchError && products.length === 0 && !search.trim() && (offline || (posCategoryId !== 'assemblies' && categoryChildren.length === 0)) && <div className="muted-box">{offline ? 'No shop stock in the local catalogue.' : posCategoryId === 'wholesale-catalog' ? 'No enabled Wholesale Catalog products. Refresh the catalog and try again.' : posCategoryId === 'consignment-catalog' ? 'No active consignment products.' : 'No products inside this category.'}</div>}
+            {!offline && posCategoryId === 'assemblies' && !visiblePosAssemblies.length && <div className="muted-box">No active PC assemblies. Create one from Products → PC Assemblies.</div>}
           </div>
         </div>
       </div>
@@ -3351,12 +3497,12 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
         {savedInvoiceReceipt && <div className="pos-save-success-content">
           <div className="pos-save-success-icon" aria-hidden="true">✓</div>
           <div className="pos-save-success-copy">
-            <span role="status">{savedInvoiceReceipt.document.document_type === 'unconfirmed_sale' ? 'Shared draft saved' : 'Invoice saved successfully'}</span>
+            <span role="status">{savedInvoiceReceipt.document.pending_offline_sync ? 'Saved on this PC · Pending sync' : savedInvoiceReceipt.document.document_type === 'unconfirmed_sale' ? 'Shared draft saved' : 'Invoice saved successfully'}</span>
             <h3>{savedInvoiceReceipt.document.document_no}</h3>
-            <p>{money(savedInvoiceReceipt.document.total_amount)} has been saved to Documents{savedInvoiceReceipt.document.document_type === 'unconfirmed_sale' ? ' as a shared draft, with its items reserved and payment still unposted' : ''}. Choose what you want to do next.</p>
+            <p>{savedInvoiceReceipt.document.pending_offline_sync ? `${money(savedInvoiceReceipt.document.total_amount)} cash received. This sale will appear in Documents after sync.` : <>{money(savedInvoiceReceipt.document.total_amount)} has been saved to Documents{savedInvoiceReceipt.document.document_type === 'unconfirmed_sale' ? ' as a shared draft, with its items reserved and payment still unposted' : ''}. Choose what you want to do next.</>}</p>
           </div>
           <div className="pos-save-success-actions">
-            <button className="primary-button" onClick={() => printAccountingDocument(savedInvoiceReceipt.document, savedInvoiceReceipt.items, savedInvoiceReceipt.flows, companySettings)}>Print A5 Invoice</button>
+            <button className="primary-button" onClick={() => printAccountingDocument(savedInvoiceReceipt.document, savedInvoiceReceipt.items, savedInvoiceReceipt.flows, companySettings)}>{savedInvoiceReceipt.document.pending_offline_sync ? 'Print Cash Receipt' : 'Print A5 Invoice'}</button>
             <button className="secondary-button" onClick={async () => {
               try {
                 await downloadAccountingDocumentPdf(savedInvoiceReceipt.document, savedInvoiceReceipt.items, savedInvoiceReceipt.flows, companySettings);
@@ -3377,6 +3523,25 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
           </div>
         </div>}
       </PosSaveDialog>
+
+      {!offline && showDesktopSetup && desktop && <div className="modal-backdrop">
+        <div className="modal-card compact-modal" role="dialog" aria-label="Set up offline checkout" aria-modal="true">
+          <OfflineTillPin title="Prepare this PC" label="Choose an offline PIN" onCancel={() => setShowDesktopSetup(false)} onSubmit={async (pin) => {
+            await desktop.prepare(pin);
+            setShowDesktopSetup(false);
+          }}><p>Use 8 to 12 digits. Enter this PIN if Windows or the app starts while Retail is unreachable.</p></OfflineTillPin>
+        </div>
+      </div>}
+      {desktop?.state?.unlocked && localReceipts && <div className="modal-backdrop"><div className="modal-card compact-modal" role="dialog" aria-label="Local cash receipts" aria-modal="true">
+        <div className="section-title-row"><h3>Local cash receipts</h3><button className="secondary-button" onClick={() => setLocalReceipts(null)}>Close</button></div>
+        <div className="offline-till-history">
+          {!localReceipts.length && <p>No cash receipts saved on this PC yet.</p>}
+          {localReceipts.map((receipt) => <button className="secondary-button" key={receipt.id} onClick={() => {
+            setLocalReceipts(null);
+            setSavedInvoiceReceipt(localCashReceipt(receipt, cashName));
+          }}><strong>{receipt.invoice?.document_no || receipt.reference}</strong><br />{fmtDate(receipt.sold_at)} · {money(receipt.total_cents / 100)} · {receipt.invoice ? 'Synced' : receipt.issue ? 'Needs review' : 'Pending sync'}</button>)}
+        </div>
+      </div></div>}
 
       {showReturnLookup && <div className="modal-backdrop return-lookup-backdrop"><div className="modal-card return-lookup-modal">
         <div className="section-title-row"><div><h3>Return or Exchange from Invoice</h3><p>Choose an invoice for {selectedCustomer?.name || 'Walk-in Customer'}, then return at the original sold price.</p></div><button className="secondary-button" onClick={() => setShowReturnLookup(false)}>Close</button></div>
@@ -3403,7 +3568,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
               <label>Selling price<input type="number" min={numberValue(selectedPosProduct.avg_cost) > 0 ? roundMoney(numberValue(selectedPosProduct.avg_cost) * (1 + numberValue(appSettings.minimum_profit_percent, 5) / 100)) : 0} step="0.01" disabled={!can('change_sale_price')} title={!can('change_sale_price') ? 'Price override permission required' : ''} value={posProductDraft.unitPrice} onFocus={selectAllText} onChange={(e) => setPosProductDraft({ ...posProductDraft, unitPrice: e.target.value })} autoFocus={can('change_sale_price') && !window.matchMedia('(max-width: 900px)').matches} />{numberValue(selectedPosProduct.avg_cost) > 0 && numberValue(appSettings.minimum_profit_percent, 5) > 0 && <small>Minimum before further discounts: {money(numberValue(selectedPosProduct.avg_cost) * (1 + numberValue(appSettings.minimum_profit_percent, 5) / 100))}</small>}</label>
               <label>Quantity<input type="number" min="0.001" max={selectedPosProduct.track_inventory === false || allowNegativeStock ? undefined : Math.max(numberValue(selectedPosProduct.available_qty) - activeBill.items.filter((item) => item.product_id === selectedPosProduct.product_id && !item.isReturn && numberValue(item.qty) > 0).reduce((sum, item) => sum + numberValue(item.qty), 0), 0)} step="0.001" value={posProductDraft.qty} onFocus={selectAllText} onChange={(e) => setPosProductDraft({ ...posProductDraft, qty: e.target.value })} autoFocus={!can('change_sale_price') && !window.matchMedia('(max-width: 900px)').matches} /></label>
             </div>
-            <section className="customer-price-history" aria-live="polite">
+            {!offline && <section className="customer-price-history" aria-live="polite">
               <div className="customer-price-history-heading">
                 <div><span>Previous selling prices</span><strong>{selectedCustomer?.name || 'Select a customer to view history'}</strong></div>
                 {selectedCustomer && <small>Recent sales of this exact item</small>}
@@ -3419,7 +3584,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
                   <button type="button" className="small-button" disabled={!can('change_sale_price')} title={!can('change_sale_price') ? 'Price override permission required' : 'Use this previous net unit price'} onClick={() => setPosProductDraft((current) => ({ ...current, unitPrice: row.effectiveUnitPrice }))}>Use price</button>
                 </div>)}
               </div>}
-            </section>
+            </section>}
             <div className="item-entry-total"><span>Line total</span><strong>{money(numberValue(posProductDraft.qty) * numberValue(posProductDraft.unitPrice))}</strong></div>
           </div>
           <div className="modal-actions product-entry-actions"><button type="button" className="secondary-button" onClick={() => setSelectedPosProduct(null)}>Cancel</button>{selectedPosProduct.track_inventory !== false && <button type="button" className="secondary-button component-credit-button" disabled={!can('process_returns') || selectedPosProduct.is_wholesale_linked === true || selectedPosProduct.inventory_ownership === 'consignment'} onClick={addSelectedProductAsComponentCredit}>↙ Swap</button>}<button type="submit" className="primary-button" disabled={!allowNegativeStock && selectedPosProduct.track_inventory !== false && numberValue(selectedPosProduct.available_qty) <= 0}>Add Item</button></div>
@@ -3472,7 +3637,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
 
             <div className="payment-screen-main">
               <div className="payment-screen-header">
-                <div><span>POS</span><h3>Payment</h3><small>Split payments and customer-credit use are handled here.</small></div>
+                <div><span>POS</span><h3>Payment</h3><small>{offline ? 'Cash checkout on this PC' : 'Split payments and customer-credit use are handled here.'}</small></div>
                 <button className="secondary-button payment-back-button" onClick={backToSaleFromPayment}>← Back to Sale</button>
               </div>
 
@@ -3495,8 +3660,9 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
                   </button>
                 ))}
               </div>
-              {!selectedCustomer && <div className="payment-party-hint">Walk-in sales must be paid in full. Select a customer to use Credit, carry a balance, or process a refund.</div>}
-              {selectedCustomer && <div className="payment-party-hint">Payments entered here apply only to this document. Use Customers &amp; Suppliers for a separate payment against old debt.</div>}
+              {offline ? <div className="payment-party-hint">Walk-in cash sales must be paid in full.</div>
+                : selectedCustomer ? <div className="payment-party-hint">Payments entered here apply only to this document. Use Customers &amp; Suppliers for a separate payment against old debt.</div>
+                  : <div className="payment-party-hint">Walk-in sales must be paid in full. Select a customer to use Credit, carry a balance, or process a refund.</div>}
 
               <div className="payment-screen-summary">
                 {selectedCustomer && balanceUsedForCurrentBill > 0 && (
@@ -3630,17 +3796,14 @@ function Dashboard({ onNavigate, canViewOnlineOrders = false } = {}) {
   }, [rangePreset, customStart, customEnd]);
 
   useEffect(() => { loadStats(); }, [selectedRange.start, selectedRange.end]);
-  useRealtimeRefresh(['products', 'customers', 'suppliers', 'documents', 'document_items', 'cashflow_entries', 'cheque_payments'], loadStats);
+  useRealtimeRefresh(['products', 'customers', 'suppliers', 'documents', 'document_items', 'cashflow_entries', 'payment_methods', 'cheque_payments'], loadStats);
 
   async function loadStats() {
     setError('');
     const fromIso = selectedRange.start ? businessDayStart(selectedRange.start).toISOString() : '';
     const toIso = selectedRange.end ? nextBusinessDayStart(selectedRange.end).toISOString() : '';
-    let cashQuery = supabase.from('cashflow_entries').select('entry_type, amount, payment_methods(affects_cashflow), documents(document_type)');
     let rangeDocsQuery = supabase.from('documents').select('id, document_no, document_type, total_amount, status, document_date, created_at').in('document_type', ['invoice', 'refund', 'purchase', 'stock_in_transit']).neq('status', 'cancelled');
     let chequeQuery = supabase.from('cheque_payments').select('id, status, amount, cheque_date').in('status', ['received', 'issued', 'deposited']);
-    if (fromIso) cashQuery = cashQuery.gte('created_at', fromIso);
-    if (toIso) cashQuery = cashQuery.lt('created_at', toIso);
     if (fromIso) rangeDocsQuery = rangeDocsQuery.gte('document_date', fromIso);
     if (toIso) rangeDocsQuery = rangeDocsQuery.lt('document_date', toIso);
     if (selectedRange.start) chequeQuery = chequeQuery.gte('cheque_date', selectedRange.start);
@@ -3651,7 +3814,7 @@ function Dashboard({ onNavigate, canViewOnlineOrders = false } = {}) {
       supabase.from('customers').select('id', { count: 'exact', head: true }),
       supabase.from('suppliers').select('id', { count: 'exact', head: true }),
       supabase.from('documents').select('id', { count: 'exact', head: true }).neq('document_type', 'cod_order'),
-      cashQuery, rangeDocsQuery, chequeQuery,
+      loadCashflowPeriod(supabase, fromIso, toIso), rangeDocsQuery, chequeQuery,
       supabase.from('documents').select('balance_amount').eq('document_type', 'invoice').gt('balance_amount', 0),
       supabase.from('product_stock_view').select('product_id, item_code, name, available_qty, min_stock_level, track_inventory').eq('is_active', true).eq('track_inventory', true).limit(1000),
       supabase.from('documents').select('id, status').eq('document_type', 'cod_order').limit(1000),
@@ -3679,13 +3842,13 @@ function Dashboard({ onNavigate, canViewOnlineOrders = false } = {}) {
     const returnLines = (itemRes.data || []).filter((line) => numberValue(line.qty) < 0 || numberValue(line.line_total) < 0);
     const returnsRevenue = returnLines.reduce((sum, line) => sum + Math.abs(numberValue(line.line_total)), 0);
     const returnsCost = returnLines.reduce((sum, line) => sum + Math.abs(numberValue(line.qty)) * numberValue(line.unit_cost), 0);
-    const flowRows = (cashRes.data || []).filter((row) => row.payment_methods?.affects_cashflow !== false && row.documents?.document_type !== 'account_transfer');
+    const flowRows = cashRes.data || [];
+    const { cashIn, cashOut } = summarizeCashflow(flowRows);
     const lowStock = (stockRes.data || []).filter((row) => numberValue(row.available_qty) <= numberValue(row.min_stock_level)).sort((a, b) => numberValue(a.available_qty) - numberValue(b.available_qty)).slice(0, 6);
     setStats({
       products: productsRes.count || 0, customers: customersRes.count || 0, suppliers: suppliersRes.count || 0, documents: docsRes.count || 0,
-      cashIn: flowRows.filter((row) => row.entry_type === 'cash_in').reduce((sum, row) => sum + numberValue(row.amount), 0),
-      cashOut: flowRows.filter((row) => row.entry_type === 'cash_out').reduce((sum, row) => sum + numberValue(row.amount), 0),
-      salesCashReceived: flowRows.filter((row) => row.entry_type === 'cash_in' && row.documents?.document_type === 'invoice').reduce((sum, row) => sum + numberValue(row.amount), 0),
+      cashIn, cashOut,
+      salesCashReceived: flowRows.filter((row) => row.counts_in_cashflow && row.entry_type === 'cash_in' && row.documents?.document_type === 'invoice').reduce((sum, row) => sum + numberValue(row.amount), 0),
       sales, cogs, grossProfit: sales - cogs, invoices: salesDocuments.length,
       refundDocuments: profitRows.filter((row) => row.hasReturn).length,
       returnsRevenue, returnsCost, returnsProfitImpact: returnsRevenue - returnsCost,
@@ -7103,11 +7266,8 @@ async function createCashflowReportPdf(entries = [], filters = {}, companySettin
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
   const margin = 7;
-  const rows = [...entries].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-  const externalRows = rows.filter((row) => row.documents?.document_type !== 'account_transfer');
-  const cashIn = externalRows.filter((row) => row.entry_type === 'cash_in').reduce((sum, row) => sum + numberValue(row.amount), 0);
-  const cashOut = externalRows.filter((row) => row.entry_type === 'cash_out').reduce((sum, row) => sum + numberValue(row.amount), 0);
-  const creditActivity = rows.filter((row) => row.entry_type === 'non_cash').reduce((sum, row) => sum + numberValue(row.amount), 0);
+  const rows = [...entries].reverse();
+  const { cashIn, cashOut, netCash, creditActivity } = summarizeCashflow(rows);
   const rangeLabel = cashflowReportRangeLabel(filters);
   const typeLabel = filters.type === 'cash_in' ? 'Cash in' : filters.type === 'cash_out' ? 'Cash out' : filters.type === 'non_cash' ? 'Credit / account activity' : 'All movement types';
   const documentLabel = filters.documentType === 'all' ? 'All documents' : documentTypeLabel(filters.documentType);
@@ -7152,7 +7312,7 @@ async function createCashflowReportPdf(entries = [], filters = {}, companySettin
   [
     ['Cash In', money(cashIn)],
     ['Cash Out', money(cashOut)],
-    ['Net Cashflow', signedMoney(cashIn - cashOut)],
+    ['Net Cashflow', signedMoney(netCash)],
     ['Credit Activity', money(creditActivity)]
   ].forEach(([label, value], index) => {
     const x = margin + index * (summaryWidth + summaryGap);
@@ -7170,11 +7330,11 @@ async function createCashflowReportPdf(entries = [], filters = {}, companySettin
   });
 
   const tableRows = rows.map((entry) => {
-    const type = entry.entry_type === 'cash_in' ? 'In' : entry.entry_type === 'cash_out' ? 'Out' : 'Credit';
+    const type = cashflowDirectionLabel(entry);
     const account = entry.payment_methods?.name || entry.account_name || '-';
     const amountPrefix = entry.entry_type === 'cash_out' ? '-' : entry.entry_type === 'cash_in' ? '+' : '';
     return [
-      new Date(entry.created_at).toLocaleString('en-LK', { timeZone: BUSINESS_TIME_ZONE, day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' }),
+      cashflowDateLabel(entry),
       type,
       account,
       entry.documents?.document_no || '-',
@@ -7363,7 +7523,7 @@ async function downloadAccountingDocumentPdf(document, items = [], flows = [], c
   const pageWidth = pdf.internal.pageSize.getWidth();
   const pageHeight = pdf.internal.pageSize.getHeight();
   const margin = Math.min(Math.max(numberValue(settings.page_margin_mm, 8), 4), 20);
-  const logoUrl = companyLogoUrl(settings);
+  const logoUrl = document.pending_offline_sync ? '' : companyLogoUrl(settings);
   let logoData = '';
   if (logoUrl) {
     try { logoData = await imageUrlToDataUrl(logoUrl); } catch { logoData = ''; }
@@ -7387,8 +7547,8 @@ async function downloadAccountingDocumentPdf(document, items = [], flows = [], c
 
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(12);
-  pdf.text(customerDocumentTypeLabel(document.document_type).toUpperCase(), pageWidth - margin, margin + 5, { align: 'right' });
-  pdf.setFontSize(10);
+  pdf.text(document.pending_offline_sync ? 'CASH RECEIPT' : customerDocumentTypeLabel(document.document_type).toUpperCase(), pageWidth - margin, margin + 5, { align: 'right' });
+  pdf.setFontSize(document.pending_offline_sync ? 7 : 10);
   pdf.text(String(document.document_no || ''), pageWidth - margin, margin + 10, { align: 'right' });
   pdf.setDrawColor(22, 136, 189);
   pdf.setLineWidth(.7);
@@ -7690,7 +7850,7 @@ async function printAccountingDocument(document, items = [], flows = [], company
     popup.document.write('<!doctype html><title>Preparing PDF</title><body style="margin:0;background:#20252a;color:#fff;font-family:Arial;display:grid;place-items:center;height:100vh">Preparing the exact PDF preview...</body>');
     popup.document.close();
     const blob = await downloadAccountingDocumentPdf(document, items, flows, companySettings, { output: 'blob' });
-    const title = `${document.document_no} - ${customerDocumentTypeLabel(document.document_type)}`;
+    const title = `${document.document_no} - ${document.pending_offline_sync ? 'Cash Receipt' : customerDocumentTypeLabel(document.document_type)}`;
     const shouldAutoPrint = options.autoPrint !== false;
     showPdfBlobPreview(popup, blob, title, shouldAutoPrint);
   } catch (printError) {
@@ -11185,6 +11345,7 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
   const [filters, setFilters] = useState({ search: '', type: 'all', documentType: 'all', paymentMethodId: 'all', datePreset: 'today', dateFrom: '', dateTo: '' });
   const [showAdd, setShowAdd] = useState(false);
   const [showTransfer, setShowTransfer] = useState(false);
+  const [transferDateEdit, setTransferDateEdit] = useState(null);
   const [selectedPaymentAccount, setSelectedPaymentAccount] = useState(null);
   const [paymentAccountHistory, setPaymentAccountHistory] = useState([]);
   const [paymentAccountHistoryLoading, setPaymentAccountHistoryLoading] = useState(false);
@@ -11194,6 +11355,8 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
   const [deletingCashflowDocument, setDeletingCashflowDocument] = useState('');
   const accountHistoryRequests = useRef(null);
   if (!accountHistoryRequests.current) accountHistoryRequests.current = createLatestRequest();
+  const periodRequests = useRef(null);
+  if (!periodRequests.current) periodRequests.current = createLatestRequest();
   const selectedAccountId = selectedPaymentAccount?.payment_method_id || '';
   const selectedAccountIdRef = useRef(selectedAccountId);
   selectedAccountIdRef.current = selectedAccountId;
@@ -11219,11 +11382,11 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
     fetchCompanySettings().then(setCompanySettings).catch((settingsError) => setError(settingsError.message));
   }, []);
   useEffect(() => {
-    const timeout = setTimeout(() => loadEntries(), 120);
-    return () => clearTimeout(timeout);
+    loadEntries();
+    return () => periodRequests.current.cancel();
   }, [filters.datePreset, filters.dateFrom, filters.dateTo]);
   useRealtimeRefresh(['cashflow_entries', 'documents'], () => { loadEntries(); loadCashAccounts(); });
-  useRealtimeRefresh(['payment_methods'], () => { loadPaymentMethods(); loadCashAccounts(); });
+  useRealtimeRefresh(['payment_methods'], () => { loadPaymentMethods(); loadCashAccounts(); loadEntries(); });
   useRealtimeRefresh(['company_settings'], () => fetchCompanySettings().then(setCompanySettings).catch(() => {}));
   useRealtimeRefresh(['register_shifts', 'cashflow_entries'], loadRegisterState);
   useRealtimeRefresh(['cheque_payments'], loadChequePayments);
@@ -11285,30 +11448,16 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
   }
 
   async function loadEntries() {
-    setError('');
+    const request = periodRequests.current.start();
     const range = cashflowDateRange(filters.datePreset, filters.dateFrom, filters.dateTo);
-    const pageSize = 1000;
-    let offset = 0;
-    const loadedEntries = [];
-    while (true) {
-      let query = supabase
-        .from('cashflow_entries')
-        .select('id, document_id, entry_type, account_name, amount, description, created_at, payment_method_id, payment_methods(name, affects_cashflow, is_paid_method, account_kind), documents(id, document_no, document_type, status, total_amount, paid_amount, notes)')
-        .order('created_at', { ascending: false })
-        .order('id', { ascending: false })
-        .range(offset, offset + pageSize - 1);
-      if (range.start) query = query.gte('created_at', range.start.toISOString());
-      if (range.end) query = query.lt('created_at', range.end.toISOString());
-      const { data, error: cashError } = await query;
-      if (cashError) {
-        setError(cashError.message);
-        return;
-      }
-      loadedEntries.push(...(data || []));
-      if (!data || data.length < pageSize) break;
-      offset += pageSize;
+    const { data, error: cashError } = await loadCashflowPeriod(supabase, range.start?.toISOString(), range.end?.toISOString(), request.signal);
+    if (!request.isCurrent()) return;
+    if (cashError) {
+      setError(cashError.message);
+      setEntries([]);
+      return;
     }
-    setEntries(loadedEntries);
+    setEntries(data);
   }
 
   async function loadPaymentMethods() {
@@ -11472,6 +11621,30 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
     } finally { setSavingDocument(false); }
   }
 
+  function editTransferDate(entry) {
+    setTransferDateEdit({ id: entry.document_id, number: entry.documents.document_no,
+      date: businessDateInput(entry.documents.document_date), error: '' });
+  }
+
+  async function saveTransferDate(event) {
+    event.preventDefault();
+    if (savingDocument || !transferDateEdit?.date) return;
+    setSavingDocument(true);
+    setError('');
+    setMessage('');
+    try {
+      const { data, error: dateError } = await supabase.rpc('update_cash_transfer_date_v99', {
+        p_document_id: transferDateEdit.id, p_transfer_date: transferDateEdit.date
+      });
+      if (dateError) throw dateError;
+      setTransferDateEdit(null);
+      setMessage(`${data.document_no} moved to ${fmtDate(data.document_date)}.`);
+      await Promise.all([loadEntries(), selectedAccountIdRef.current ? loadPaymentAccountHistory(selectedAccountIdRef.current) : Promise.resolve()]);
+    } catch (failure) {
+      setTransferDateEdit((edit) => edit && { ...edit, error: failure.message || 'Could not save the transfer date.' });
+    } finally { setSavingDocument(false); }
+  }
+
   async function exportCashflow(mode) {
     setError('');
     setMessage('');
@@ -11510,23 +11683,17 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
 
   const periodLedger = useMemo(() => buildPeriodCashflowLedger(entries, filters.paymentMethodId), [entries, filters.paymentMethodId]);
   const filteredEntries = periodLedger.filter((entry) => {
-    if (entry.entry_type !== 'non_cash' && entry.payment_methods?.affects_cashflow === false) return false;
     const docType = entry.documents?.document_type || '';
     const text = `${entry.description || ''} ${entry.account_name || ''} ${entry.payment_methods?.name || ''} ${entry.documents?.document_no || ''} ${docType}`.toLowerCase();
     if (filters.search.trim() && !text.includes(filters.search.trim().toLowerCase())) return false;
     if (filters.type !== 'all' && entry.entry_type !== filters.type) return false;
     if (filters.documentType !== 'all' && docType !== filters.documentType) return false;
-    if (filters.paymentMethodId !== 'all' && entry.payment_method_id !== filters.paymentMethodId) return false;
     return true;
   });
 
-  const periodExternalEntries = entries.filter((row) => row.documents?.document_type !== 'account_transfer' && row.payment_methods?.affects_cashflow !== false);
-  const cashIn = periodExternalEntries.filter((row) => row.entry_type === 'cash_in').reduce((sum, row) => sum + Number(row.amount || 0), 0);
-  const cashOut = periodExternalEntries.filter((row) => row.entry_type === 'cash_out').reduce((sum, row) => sum + Number(row.amount || 0), 0);
-  const creditActivity = entries.filter((row) => row.entry_type === 'non_cash').reduce((sum, row) => sum + Number(row.amount || 0), 0);
-  const netCash = cashIn - cashOut;
-  const cashflowContributions = periodExternalEntries.reduce((totals, row) => {
-    if (!['cash_in', 'cash_out'].includes(row.entry_type)) return totals;
+  const { cashIn, cashOut, netCash, creditActivity } = summarizeCashflow(entries);
+  const cashflowContributions = entries.reduce((totals, row) => {
+    if (!row.counts_in_cashflow) return totals;
     const accountKind = row.payment_methods?.account_kind === 'cash'
       ? 'cash'
       : row.payment_methods?.account_kind === 'bank'
@@ -11561,6 +11728,11 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
     return usageDifference || String(left.payment_method_name || '').localeCompare(String(right.payment_method_name || ''));
   });
   const sourceAccount = cashAccounts.find((account) => account.payment_method_id === transferForm.from_payment_method_id);
+  const destinationAccount = cashAccounts.find((account) => account.payment_method_id === transferForm.to_payment_method_id);
+  const transferCashflowEffect = sourceAccount?.affects_cashflow === true && destinationAccount?.affects_cashflow === false
+    ? `Cash Out ${money(transferForm.amount)}`
+    : sourceAccount?.affects_cashflow === false && destinationAccount?.affects_cashflow === true
+      ? `Cash In ${money(transferForm.amount)}` : money(0);
   const currentRegister = registerState.current;
   const closingVariance = numberValue(registerForm.counted_cash) - numberValue(currentRegister?.live_expected_cash);
 
@@ -11643,15 +11815,15 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
           <tbody>
             {filteredEntries.map((entry) => (
               <tr key={entry.id} className={entry.document_id ? 'clickable-row' : ''} onClick={() => entry.document_id && setPreviewDocumentId(entry.document_id)}>
-                <td>{fmtDate(entry.created_at)}</td>
-                <td><span className={`cash-direction-pill ${entry.entry_type}`}>{entry.entry_type === 'non_cash' ? 'Credit / account' : entry.entry_type.replace('_', ' ')}</span></td>
+                <td>{fmtDate(entry.transaction_at)}</td>
+                <td><span className={`cash-direction-pill ${entry.entry_type}`}>{cashflowDirectionLabel(entry)}</span></td>
                 <td>{entry.payment_methods?.name || entry.account_name || '-'}</td>
                 <td>{entry.document_id ? <button className="document-link-button" onClick={(event) => { event.stopPropagation(); setPreviewDocumentId(entry.document_id); }}>{entry.documents?.document_no || 'View document'}</button> : '-'}</td>
                 <td>{documentTypeLabel(entry.documents?.document_type)}</td>
                 <td className="description-cell">{entry.description || '-'}</td>
                 <td className={entry.entry_type === 'cash_out' ? 'negative-balance' : entry.entry_type === 'cash_in' ? 'positive-balance' : ''}><strong>{entry.entry_type === 'cash_out' ? '-' : entry.entry_type === 'cash_in' ? '+' : ''}{money(entry.amount)}</strong></td>
                 <td className={`cashflow-ledger-balance ${entry.period_balance_after < 0 ? 'negative-balance' : ''}`}><strong>{signedMoney(entry.period_balance_after)}</strong></td>
-                <td><div className="cashflow-row-actions" onClick={(event) => event.stopPropagation()}><button className="small-button" disabled={!entry.document_id || Boolean(deletingCashflowDocument)} onClick={() => { if (entry.document_id) setPreviewDocumentId(entry.document_id); }}>View</button>{canDeleteCashflow && entry.document_id && isManualCashflowDocument(entry.documents) && <button type="button" className="small-button danger" disabled={Boolean(deletingCashflowDocument)} onClick={() => deleteCashflowMovement(entry)}>{deletingCashflowDocument === entry.document_id ? 'Deleting…' : 'Delete'}</button>}</div></td>
+                <td><div className="cashflow-row-actions" onClick={(event) => event.stopPropagation()}><button className="small-button" disabled={!entry.document_id || Boolean(deletingCashflowDocument)} onClick={() => { if (entry.document_id) setPreviewDocumentId(entry.document_id); }}>View</button>{entry.documents?.document_type === 'account_transfer' && <button type="button" className="small-button" onClick={() => editTransferDate(entry)}>Edit date</button>}{canDeleteCashflow && entry.document_id && isManualCashflowDocument(entry.documents) && <button type="button" className="small-button danger" disabled={Boolean(deletingCashflowDocument)} onClick={() => deleteCashflowMovement(entry)}>{deletingCashflowDocument === entry.document_id ? 'Deleting…' : 'Delete'}</button>}</div></td>
               </tr>
             ))}
             {filteredEntries.length === 0 && <EmptyRow colSpan={9} text="No cashflow entries found for this date range." />}
@@ -11691,7 +11863,7 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
             <div className="section-title-row"><div><span className={`payment-account-category ${category}`}>{categoryLabel}</span><h3>{selectedPaymentAccount.payment_method_name}</h3><p>{selectedPaymentAccount.affects_cashflow === false ? 'These movements update this account balance but are excluded from Cash In, Cash Out, Net and the daily register.' : 'All-time payment-account movements. The newest transactions are shown first.'}</p></div><button type="button" className="secondary-button" onClick={() => setSelectedPaymentAccount(null)}>Close</button></div>
             <div className={`payment-account-history-summary ${category}`}><span>{category === 'credit' ? 'Recorded credit activity' : 'Current balance'}</span><strong className={numberValue(displayedAmount) < 0 ? 'negative-balance' : ''}>{signedMoney(displayedAmount)}</strong><small>{numberValue(selectedPaymentAccount.usage_count)} recorded use{numberValue(selectedPaymentAccount.usage_count) === 1 ? '' : 's'}{selectedPaymentAccount.is_active ? '' : ' · Inactive payment type'}</small></div>
             {paymentAccountHistoryError && <div className="error-box">{paymentAccountHistoryError}</div>}
-            {paymentAccountHistoryLoading ? <div className="muted-box">Loading transactions...</div> : <PaymentAccountLedger entries={paymentAccountHistory} account={selectedPaymentAccount} money={signedMoney} documentTypeLabel={documentTypeLabel} canDelete={canDeleteCashflow} deleting={deletingCashflowDocument} onDelete={deleteCashflowMovement} onView={setPreviewDocumentId} />}
+            {paymentAccountHistoryLoading ? <div className="muted-box">Loading transactions...</div> : <PaymentAccountLedger entries={paymentAccountHistory} account={selectedPaymentAccount} money={signedMoney} documentTypeLabel={documentTypeLabel} canDelete={canDeleteCashflow} deleting={deletingCashflowDocument} onDelete={deleteCashflowMovement} onView={setPreviewDocumentId} onEditTransferDate={editTransferDate} />}
             <div className="payment-account-history-footer"><small className="muted-text">{paymentAccountHistory.length} transactions shown. {category === 'credit' ? 'Credit activity' : 'Balances'} include all earlier transactions.</small>{paymentAccountHasMore && <button type="button" className="secondary-button" disabled={paymentAccountHistoryLoading || paymentAccountLoadingMore || Boolean(deletingCashflowDocument)} onClick={() => loadPaymentAccountHistory(selectedAccountId, true)}>{paymentAccountLoadingMore ? 'Loading…' : 'Load older transactions'}</button>}</div>
           </div>
         </div>;
@@ -11728,7 +11900,7 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
       {showTransfer && (
         <div className="modal-backdrop">
           <div className="modal-card cash-transfer-modal">
-            <div className="section-title-row"><div><h3>Transfer Money</h3><p>Move money between paid payment accounts. Both account histories update; Cash In, Cash Out and income/expense totals do not.</p></div><button type="button" className="secondary-button" onClick={() => setShowTransfer(false)}>Close</button></div>
+            <div className="section-title-row"><div><h3>Transfer Money</h3><p>Transfers between a cashflow-enabled account and an excluded account count on the enabled side.</p></div><button type="button" className="secondary-button" onClick={() => setShowTransfer(false)}>Close</button></div>
             <form onSubmit={saveAccountTransfer}>
               <div className="cash-transfer-grid">
                 <label>From account<select value={transferForm.from_payment_method_id} onChange={(e) => { const fromId = e.target.value; const toId = transferForm.to_payment_method_id === fromId ? transferableMethods.find((method) => method.id !== fromId)?.id || '' : transferForm.to_payment_method_id; setTransferForm({ ...transferForm, from_payment_method_id: fromId, to_payment_method_id: toId }); }}>{transferableMethods.map((method) => <option key={method.id} value={method.id}>{method.name}</option>)}</select><small>Available: {sourceAccount ? signedMoney(sourceAccount.balance) : '-'}</small></label>
@@ -11737,12 +11909,18 @@ function CashflowPage({ permissions = {}, isAdmin = false }) {
                 <label>Amount<input type="number" min="0.01" step="0.01" value={transferForm.amount} onFocus={selectAllText} onChange={(e) => setTransferForm({ ...transferForm, amount: e.target.value })} required /></label>
                 <label className="wide-field">Description<input value={transferForm.description} onChange={(e) => setTransferForm({ ...transferForm, description: e.target.value })} placeholder="Example: Daily cash deposit" /></label>
               </div>
-              <div className="cash-transfer-effect"><div><span>Source account</span><strong>-{money(transferForm.amount)}</strong></div><div><span>Destination account</span><strong>+{money(transferForm.amount)}</strong></div><div><span>Combined balance change</span><strong>{money(0)}</strong></div></div>
+              <div className="cash-transfer-effect"><div><span>Source account</span><strong>-{money(transferForm.amount)}</strong></div><div><span>Destination account</span><strong>+{money(transferForm.amount)}</strong></div><div><span>Cashflow effect</span><strong>{transferCashflowEffect}</strong></div></div>
               <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setShowTransfer(false)}>Cancel</button><button className="primary-button">Save Transfer</button></div>
             </form>
           </div>
         </div>
       )}
+      {transferDateEdit && <div className="modal-backdrop"><form className="modal-card compact-modal" onSubmit={saveTransferDate}>
+        <h3>Edit transfer date</h3><p>{transferDateEdit.number}</p>
+        {transferDateEdit.error && <div className="error-box" role="alert">{transferDateEdit.error}</div>}
+        <label>Transfer date<input type="date" value={transferDateEdit.date} onChange={(event) => setTransferDateEdit({ ...transferDateEdit, date: event.target.value })} autoFocus required /></label>
+        <div className="modal-actions"><button type="button" className="secondary-button" onClick={() => setTransferDateEdit(null)} disabled={savingDocument}>Cancel</button><button className="primary-button" disabled={savingDocument}>Save date</button></div>
+      </form></div>}
       {previewDocumentId && <DocumentPreviewModal documentId={previewDocumentId} onClose={() => setPreviewDocumentId('')} />}
     </section>
   );
@@ -12084,7 +12262,7 @@ function ReportsPage() {
     const timeout = setTimeout(() => loadPeriodReports(), 160);
     return () => clearTimeout(timeout);
   }, [period.from, period.to]);
-  useRealtimeRefresh(['documents', 'document_items', 'cashflow_entries', 'stock_movements'], loadPeriodReports, 420);
+  useRealtimeRefresh(['documents', 'document_items', 'cashflow_entries', 'payment_methods', 'stock_movements'], loadPeriodReports, 420);
   useRealtimeRefresh(['customers', 'suppliers', 'payment_methods', 'company_settings'], loadReportLookups, 420);
 
   async function loadReportLookups() {
@@ -12112,12 +12290,7 @@ function ReportsPage() {
         .lt('document_date', periodBounds.endExclusive)
         .order('document_date', { ascending: false })
         .limit(2000),
-      supabase.from('cashflow_entries')
-        .select('id, document_id, entry_type, account_name, payment_method_id, amount, description, created_at, payment_methods(name, affects_cashflow), documents(document_type, supplier_id, customer_id, document_no)')
-        .gte('created_at', periodBounds.start)
-        .lt('created_at', periodBounds.endExclusive)
-        .order('created_at', { ascending: false })
-        .limit(3000),
+      loadCashflowPeriod(supabase, periodBounds.start, periodBounds.endExclusive),
       supabase.from('stock_movements')
         .select('id, product_id, document_id, movement_type, qty, unit_cost, notes, created_at, products(item_code, name), documents(document_no, document_type)')
         .gte('created_at', periodBounds.start)
@@ -12216,7 +12389,8 @@ function ReportsPage() {
   const settlementPartyName = (document) => customerMap.get(document.customer_id)?.name || supplierMap.get(document.supplier_id)?.name || 'Unknown profile';
   const customerBalancePaymentRows = buildBalancePaymentRows({ documents, flows: documentFlows, side: 'sales', partyName: settlementPartyName, partyId: customerId, paymentMethodId });
   const purchaseBalancePaymentRows = buildBalancePaymentRows({ documents, flows: documentFlows, side: 'purchase', partyName: settlementPartyName, partyId: customerId, paymentMethodId });
-  const filteredCashflows = cashflows.filter((flow) => { const doc = documentMap.get(flow.document_id); if (flow.entry_type !== 'non_cash' && flow.payment_methods?.affects_cashflow === false) return false; if (customerId && doc?.customer_id !== customerId) return false; if (paymentMethodId && flow.payment_method_id !== paymentMethodId) return false; return true; });
+  const filteredCashflows = cashflows.filter((flow) => (flow.entry_type === 'non_cash' || flow.payment_methods?.affects_cashflow !== false)
+    && (!customerId || flow.documents?.customer_id === customerId) && (!paymentMethodId || flow.payment_method_id === paymentMethodId));
 
   function supplierName(row) { return supplierMap.get(row.supplier_id)?.name || customerMap.get(row.customer_id)?.name || '-'; }
 
@@ -12337,8 +12511,8 @@ function ReportsPage() {
     if (activeReport === 'jobs_repairs') { const rows = documents.filter((row) => row.document_type === 'job'); return { title: 'Jobs & Repairs', description: 'Repair jobs received and their current status.', totals: [['Jobs', rows.length], ['Open', rows.filter((row) => !['completed', 'cancelled'].includes(row.job_status || row.status)).length], ['Completed', rows.filter((row) => (row.job_status || row.status) === 'completed').length]], columns: [{ key: 'date', label: 'Received', render: (row) => fmtDate(row.document_date) }, { key: 'job_no', label: 'Job Number', render: (row) => row.job_no || row.document_no }, { key: 'customer', label: 'Customer', render: (row) => customerMap.get(row.customer_id)?.name || '-' }, { key: 'status', label: 'Job Status', render: (row) => (row.job_status || row.status || '').replace('_', ' ') }, { key: 'notes', label: 'Notes' }], rows }; }
     if (activeReport === 'inventory_documents') { const rows = documents.filter((row) => ['stock_in_transit', 'stock_adjustment', 'stock_condition_transfer', 'consignment_intake', 'consignment_return', 'trade_in'].includes(row.document_type)); return { title: 'Inventory Documents', description: 'Transit, adjustment, stock-condition, consignment, and trade-in documents.', totals: [['Documents', rows.length], ['Value', money(rows.reduce((sum, row) => sum + numberValue(row.total_amount), 0))]], columns: [{ key: 'date', label: 'Date', render: (row) => fmtDate(row.document_date) }, { key: 'document_no', label: 'Document' }, { key: 'type', label: 'Type', render: (row) => documentTypeLabel(row.document_type) }, { key: 'party', label: 'Customer / Supplier', render: (row) => customerMap.get(row.customer_id)?.name || supplierMap.get(row.supplier_id)?.name || '-' }, { key: 'status', label: 'Status' }, { key: 'total', label: 'Value', render: (row) => money(row.total_amount) }], rows }; }
     if (activeReport === 'stock_movement') return { title: 'Stock Movement', description: 'Every stock quantity change recorded during the period.', totals: [['Movements', stockMovements.length], ['Quantity Movement', stockMovements.reduce((sum, row) => sum + numberValue(row.qty), 0)]], columns: [{ key: 'date', label: 'Date', render: (row) => new Date(row.created_at).toLocaleString('en-LK') }, { key: 'document', label: 'Document', render: (row) => row.documents?.document_no || '-' }, { key: 'type', label: 'Movement', render: (row) => String(row.movement_type || '').replaceAll('_', ' ') }, { key: 'code', label: 'Code', render: (row) => row.products?.item_code || '-' }, { key: 'product', label: 'Product', render: (row) => row.products?.name || '-' }, { key: 'qty', label: 'Qty' }, { key: 'unit_cost', label: 'Unit Cost', render: (row) => money(row.unit_cost) }, { key: 'value', label: 'Value', render: (row) => money(numberValue(row.qty) * numberValue(row.unit_cost)) }], rows: stockMovements };
-    const externalCashflows = filteredCashflows.filter((row) => documentMap.get(row.document_id)?.document_type !== 'account_transfer');
-    const cashIn = externalCashflows.filter((row) => row.entry_type === 'cash_in').reduce((sum, row) => sum + numberValue(row.amount), 0); const cashOut = externalCashflows.filter((row) => row.entry_type === 'cash_out').reduce((sum, row) => sum + numberValue(row.amount), 0); return { title: 'Transaction History', description: 'Cash, bank, card, credit, customer payments, supplier payments, expenses, and other income. Transfers appear in the rows but are excluded from Cash In and Cash Out totals.', totals: [['Cash In', money(cashIn)], ['Cash Out', money(cashOut)], ['Net', signedMoney(cashIn - cashOut)], ['Entries', filteredCashflows.length]], columns: [{ key: 'date', label: 'Date', render: (row) => new Date(row.created_at).toLocaleString('en-LK') }, { key: 'direction', label: 'Type', render: (row) => row.entry_type.replace('_', ' ') }, { key: 'method', label: 'Payment Type', render: (row) => row.payment_methods?.name || row.account_name || '-' }, { key: 'document', label: 'Document', render: (row) => documentMap.get(row.document_id)?.document_no || '-' }, { key: 'document_type', label: 'Document Type', render: (row) => documentTypeLabel(documentMap.get(row.document_id)?.document_type) }, { key: 'description', label: 'Description' }, { key: 'amount', label: 'Amount', render: (row) => `${row.entry_type === 'cash_out' ? '-' : row.entry_type === 'cash_in' ? '+' : ''}${money(row.amount)}`, className: (row) => row.entry_type === 'cash_out' ? 'negative-balance' : row.entry_type === 'cash_in' ? 'positive-balance' : '' }], rows: filteredCashflows };
+    const { cashIn, cashOut, netCash } = summarizeCashflow(filteredCashflows);
+    return { title: 'Transaction History', description: 'Cash, bank, card, credit and other payment movements. Transfers between enabled and excluded accounts count on the enabled side.', totals: [['Cash In', money(cashIn)], ['Cash Out', money(cashOut)], ['Net', signedMoney(netCash)], ['Entries', filteredCashflows.length]], columns: [{ key: 'date', label: 'Date', render: cashflowDateLabel }, { key: 'direction', label: 'Type', render: cashflowDirectionLabel }, { key: 'method', label: 'Payment Type', render: (row) => row.payment_methods?.name || row.account_name || '-' }, { key: 'document', label: 'Document', render: (row) => row.documents?.document_no || '-' }, { key: 'document_type', label: 'Document Type', render: (row) => documentTypeLabel(row.documents?.document_type) }, { key: 'description', label: 'Description' }, { key: 'amount', label: 'Amount', render: (row) => `${row.entry_type === 'cash_out' ? '-' : row.entry_type === 'cash_in' ? '+' : ''}${money(row.amount)}`, className: (row) => row.entry_type === 'cash_out' ? 'negative-balance' : row.entry_type === 'cash_in' ? 'positive-balance' : '' }], rows: filteredCashflows };
   }
 
   const selectedReport = activeReport ? buildReport() : null;

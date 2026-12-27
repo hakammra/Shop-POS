@@ -1,7 +1,7 @@
 import { Fragment } from 'react';
 import { cashflowMonth, isManualCashflowDocument } from '../lib/cashflowLedger';
 
-export default function PaymentAccountLedger({ entries, account, money, documentTypeLabel, onView, onDelete, canDelete, deleting }) {
+export default function PaymentAccountLedger({ entries, account, money, documentTypeLabel, onView, onDelete, onEditTransferDate, canDelete, deleting }) {
   const credit = account.is_paid_method === false;
   return <div className="table-wrap payment-account-history-table"><table>
     <thead><tr><th>Date</th><th>Direction</th><th>Document</th><th>Type</th><th>Description</th><th>Amount</th><th>{credit ? 'Credit activity after' : 'Balance after'}</th><th>Actions</th></tr></thead>
@@ -23,6 +23,7 @@ export default function PaymentAccountLedger({ entries, account, money, document
           <td className={`cashflow-ledger-balance ${Number(entry.balance_after) < 0 ? 'negative-balance' : ''}`}><strong>{money(entry.balance_after)}</strong></td>
           <td><div className="cashflow-row-actions">
             <button type="button" className="small-button" disabled={!entry.document_id || Boolean(deleting)} onClick={() => onView(entry.document_id)}>View</button>
+            {transfer && onEditTransferDate && <button type="button" className="small-button" disabled={Boolean(deleting)} onClick={() => onEditTransferDate(entry)}>Edit date</button>}
             {canDelete && entry.document_id && isManualCashflowDocument(entry.documents) && <button type="button" className="small-button danger" disabled={Boolean(deleting)} onClick={() => onDelete(entry)}>{deleting === entry.document_id ? 'Deleting…' : 'Delete'}</button>}
           </div></td>
         </tr>

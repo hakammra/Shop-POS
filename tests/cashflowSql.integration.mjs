@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { PGlite } from '../tmp/cashflow-sql-check/node_modules/@electric-sql/pglite/dist/index.js';
-import { cashflowMonth } from '../src/lib/cashflowLedger.js';
+import { buildPeriodCashflowLedger, cashflowMonth, summarizeCashflow } from '../src/lib/cashflowLedger.js';
 
 const sql = (path) => readFile(new URL(`../${path}`, import.meta.url), 'utf8');
 const fn = (source, name) => source.match(new RegExp(`create or replace function public\\.${name}\\([\\s\\S]*?\\n\\$\\$;`, 'i'))[0];
@@ -131,6 +131,50 @@ test('cashflow backend permission, reversal and ledger integration', async (t) =
       const emptyId = (await query("insert into payment_methods(name) values('empty') returning id"))[0].id;
       assert.deepEqual((await history(emptyId)).entries, []);
       assert.equal((await history(emptyId)).account.balance, 0);
+    });
+    await t.test('backdated transfers cross the cashflow boundary on the enabled side only', async () => {
+      const migration = await sql('supabase/sql/099_cashflow_transfer_reporting.sql');
+      await db.exec(migration);
+      await db.exec(migration);
+      await db.exec(`insert into payment_methods(name, account_kind, affects_cashflow)
+        values ('tracked bank', 'bank', true), ('holding', 'other', false);`);
+      const postedAt = '2026-10-28T10:00:00Z';
+      const transferDate = '2026-10-09T00:00:00Z';
+      const addTransfer = async (amount, from, to) => {
+        const { document, methodId } = await addDocument('account_transfer', amount, from, postedAt, { documentDate: transferDate, direction: 'cash_out' });
+        const [destination] = await query(`insert into cashflow_entries(document_id, entry_type, amount, payment_method_id, created_at)
+          select $1, 'cash_in', $2, id, $4 from payment_methods where name = $3 returning payment_method_id`, [document.id, amount, to, postedAt]);
+        return { ...document, from: methodId, to: destination.payment_method_id };
+      };
+      const pocket = await addTransfer(500, 'cash', 'holding');
+      await addTransfer(120, 'bank', 'cash');
+      await addTransfer(80, 'cash', 'tracked bank');
+      await addTransfer(90, 'bank', 'holding');
+      const expense = await addDocument('expense', 20, 'cash', postedAt, { documentDate: transferDate });
+      const reportDay = (day) => query(`select * from cashflow_reporting_v99
+        where (transaction_at at time zone 'Asia/Colombo')::date = $1::date
+        order by transaction_at desc, created_at desc, id desc`, [day]);
+      const oldRows = await reportDay('2026-10-09');
+      assert.equal(oldRows.length, 8);
+      assert.deepEqual(summarizeCashflow(oldRows), { cashIn: 120, cashOut: 500, netCash: -380, creditActivity: 0 });
+      assert.equal(buildPeriodCashflowLedger(oldRows)[0].period_balance_after, -380);
+      assert.deepEqual(summarizeCashflow(await reportDay('2026-10-28')), { cashIn: 0, cashOut: 20, netCash: -20, creditActivity: 0 });
+
+      const before = await query('select * from cashflow_entries where document_id = $1 order by id', [pocket.id]);
+      await useStaff(staff);
+      await assert.rejects(query('select update_cash_transfer_date_v99($1,$2)', [pocket.id, '2026-10-12']), /Cashflow permission required/i);
+      await useStaff(admin);
+      await assert.rejects(query('select update_cash_transfer_date_v99($1,$2)', [expense.document.id, '2026-10-12']), /transfer not found/i);
+      await query('select update_cash_transfer_date_v99($1,$2)', [pocket.id, '2026-10-12']);
+      assert.deepEqual(await query('select * from cashflow_entries where document_id = $1 order by id', [pocket.id]), before);
+      assert.deepEqual(summarizeCashflow(await reportDay('2026-10-12')), { cashIn: 0, cashOut: 500, netCash: -500, creditActivity: 0 });
+      assert.equal(summarizeCashflow(await reportDay('2026-10-09')).cashOut, 0);
+      for (const account of [pocket.from, pocket.to]) {
+        const entry = (await history(account)).entries.find((row) => row.document_id === pocket.id);
+        assert.equal(new Date(entry.transaction_at).toISOString(), '2026-10-12T00:00:00.000Z');
+      }
+      assert.deepEqual(await query(`select has_table_privilege('authenticated', 'public.cashflow_reporting_v99', 'select') as authenticated,
+        has_table_privilege('anon', 'public.cashflow_reporting_v99', 'select') as anon`), [{ authenticated: true, anon: false }]);
     });
     await t.test('migration is safe to rerun without deleting movements or granting staff access', async () => {
       const before = await query('select count(*)::int as n from cashflow_entries');

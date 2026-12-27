@@ -1,0 +1,15 @@
+.desktop-sync-bar {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+}
+.desktop-sync-bar > span { flex: 1 1 auto; }
+.offline-till-pin { display: grid; gap: 12px; }
+.offline-till-pin h3, .offline-till-pin p { margin: 0; }
+.offline-till-history { max-height: 60vh; overflow: auto; }
+.offline-till-history button { width: 100%; text-align: left; margin-bottom: 6px; }
