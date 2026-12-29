@@ -20,6 +20,7 @@ import { buildBalancePaymentRows } from './lib/balancePaymentReport';
 import { buildProfitMarginSummary } from './lib/profitMarginReport';
 import { applyPostingCosts, productIdsNeedingCostRefresh } from './lib/saleCostSnapshots';
 import { localCashReceipt, offlineCashBasket } from './lib/desktopOfflineSale';
+import { isReusableQuotation, printableDocumentNotes, quotationSaleHandoff } from './lib/quotationSales';
 import * as XLSX from 'xlsx';
 import Storefront from './Storefront';
 
@@ -1852,7 +1853,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
           ? `Loaded ${quote.sourceDocumentNo || ''}. Review it, then save to confirm the sale.`
           : quote.reservationId
             ? `Loaded reservation ${quote.reservationNo || ''}. Its advance is available as customer credit; select payment only for the remaining amount.`
-            : `Loaded quotation ${quote.quoteNo || ''} into POS. Select payment and save as invoice.`);
+            : `Loaded quotation ${quote.quoteNo || ''}. Choose the customer or continue as walk-in, then take payment.`);
     } catch {
       window.localStorage.removeItem(QUOTE_TO_POS_KEY);
     }
@@ -3157,12 +3158,6 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       setMessage(error.message);
       return;
     }
-    if (!isUnconfirmed && !isEditingInvoice && activeBill.sourceQuoteId && data?.id) {
-      await supabase
-        .from('documents')
-        .update({ status: 'converted', linked_document_id: data.id, notes: `${activeBill.notes || ''}\nConverted to invoice ${data.document_no || activeBill.documentNo}`.trim() })
-        .eq('id', activeBill.sourceQuoteId);
-    }
     let savedDocument = {
       id: data?.id,
       document_no: data?.document_no || activeBill.documentNo,
@@ -3882,7 +3877,7 @@ function Dashboard({ onNavigate, canViewOnlineOrders = false } = {}) {
 
     <article className="panel-card dashboard-profit-panel"><div className="dashboard-panel-title"><div><span>Profit calculation</span><h3>{selectedRange.label}</h3><small className="dashboard-return-impact">{stats.refundDocuments} return document{stats.refundDocuments === 1 ? '' : 's'} in this period · {money(stats.returnsRevenue)} returned sales · {money(stats.returnsCost)} returned cost</small></div><div className="dashboard-profit-equation"><span><small>Net sales</small><strong>{money(stats.sales)}</strong></span><b>−</b><span><small>Net COGS</small><strong>{money(stats.cogs)}</strong></span><b>=</b><span><small>Gross profit</small><strong className={stats.grossProfit >= 0 ? 'positive-balance' : 'negative-balance'}>{money(stats.grossProfit)}</strong></span></div></div><div className="table-wrap dashboard-profit-table"><table><thead><tr><th>Invoice</th><th>Date</th><th>Net Sales</th><th>Net COGS</th><th>Gross Profit</th><th>Margin</th></tr></thead><tbody>{stats.profitRows.map((row) => <tr key={row.id} className={row.hasReturn ? 'dashboard-refund-row' : ''}><td><strong>{row.document_no}</strong><small className="table-subtext">{row.hasReturn ? 'Return recorded in this period' : `${row.lines.length} item line${row.lines.length === 1 ? '' : 's'}`}</small></td><td>{fmtDate(row.document_date || row.created_at)}</td><td>{money(row.revenue)}</td><td>{money(row.cogs)}</td><td className={row.grossProfit >= 0 ? 'positive-balance' : 'negative-balance'}>{money(row.grossProfit)}</td><td>{row.revenue ? `${(row.grossProfit / row.revenue * 100).toFixed(1)}%` : '0.0%'}</td></tr>)}{!stats.profitRows.length && <EmptyRow colSpan={6} text={`No sales or refunds for ${selectedRange.label.toLowerCase()}.`} />}</tbody></table></div></article>
 
-    <div className="dashboard-content-grid"><article className="panel-card dashboard-activity"><div className="dashboard-panel-title"><div><span>Latest activity</span><h3>Recent documents</h3></div><button type="button" onClick={() => onNavigate?.('documents')}>View all</button></div><div className="dashboard-document-list">{stats.recentDocuments.map((document) => <div key={document.id}><span className={`dashboard-doc-icon ${document.document_type}`}>{document.document_type === 'invoice' ? 'S' : document.document_type === 'purchase' ? 'P' : document.document_type === 'cod_order' ? 'C' : 'D'}</span><div><strong>{document.document_no}</strong><small>{documentTypeLabel(document.document_type)} · {fmtDate(document.created_at)}</small></div><span className="dashboard-doc-status">{String(document.status || '').replaceAll('_', ' ')}</span><b>{money(document.total_amount)}</b></div>)}{!stats.recentDocuments.length && <div className="muted-box">No documents yet.</div>}</div></article><article className="panel-card dashboard-stock-watch"><div className="dashboard-panel-title"><div><span>Inventory watch</span><h3>Low stock</h3></div><button type="button" onClick={() => onNavigate?.('stock')}>Open stock</button></div><div className="dashboard-stock-list">{stats.lowStock.map((product) => <div key={product.product_id}><span><strong>{product.name}</strong><small>{product.item_code}</small></span><b className={numberValue(product.available_qty) <= 0 ? 'empty' : ''}>{numberValue(product.available_qty)} available</b></div>)}{!stats.lowStock.length && <div className="dashboard-all-good"><span>✓</span><strong>Stock levels look healthy</strong><small>No products are at or below their minimum level.</small></div>}</div></article></div>
+    <div className="dashboard-content-grid"><article className="panel-card dashboard-activity"><div className="dashboard-panel-title"><div><span>Latest activity</span><h3>Recent documents</h3></div><button type="button" onClick={() => onNavigate?.('documents')}>View all</button></div><div className="dashboard-document-list">{stats.recentDocuments.map((document) => <div key={document.id}><span className={`dashboard-doc-icon ${document.document_type}`}>{document.document_type === 'invoice' ? 'S' : document.document_type === 'purchase' ? 'P' : document.document_type === 'cod_order' ? 'C' : 'D'}</span><div><strong>{document.document_no}</strong><small>{documentTypeLabel(document.document_type)} · {fmtDate(document.created_at)}</small></div><span className="dashboard-doc-status">{!isReusableQuotation(document) && String(document.status || '').replaceAll('_', ' ')}</span><b>{money(document.total_amount)}</b></div>)}{!stats.recentDocuments.length && <div className="muted-box">No documents yet.</div>}</div></article><article className="panel-card dashboard-stock-watch"><div className="dashboard-panel-title"><div><span>Inventory watch</span><h3>Low stock</h3></div><button type="button" onClick={() => onNavigate?.('stock')}>Open stock</button></div><div className="dashboard-stock-list">{stats.lowStock.map((product) => <div key={product.product_id}><span><strong>{product.name}</strong><small>{product.item_code}</small></span><b className={numberValue(product.available_qty) <= 0 ? 'empty' : ''}>{numberValue(product.available_qty)} available</b></div>)}{!stats.lowStock.length && <div className="dashboard-all-good"><span>✓</span><strong>Stock levels look healthy</strong><small>No products are at or below their minimum level.</small></div>}</div></article></div>
     <div className="dashboard-mini-stats"><div><span>Products</span><strong>{stats.products}</strong></div><div><span>Customers</span><strong>{stats.customers}</strong></div><div><span>Suppliers</span><strong>{stats.suppliers}</strong></div><div><span>All documents</span><strong>{stats.documents}</strong></div></div>
   </section>;
 }
@@ -4422,36 +4417,27 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
     setTransitArrivalDocument(selected);
   }
 
-  async function convertQuotationToInvoice() {
+  async function openQuotationInPos() {
     if (!can('pos_sales')) { setError('POS sales permission required.'); return; }
-    if (!selected || selected.document_type !== 'quotation') return;
+    if (busyAction || !isReusableQuotation(selected)) return;
     setBusyAction(true);
     setError('');
     setMessage('');
-    const { data: quoteItems, error: itemError } = await supabase
-      .from('document_items')
-      .select('*')
-      .eq('document_id', selected.id)
-      .order('created_at', { ascending: true });
-    setBusyAction(false);
-    if (itemError) {
-      setError(itemError.message);
-      return;
+    try {
+      const { data: quoteItems, error: itemError } = await supabase
+        .from('document_items')
+        .select('*')
+        .eq('document_id', selected.id)
+        .order('created_at', { ascending: true }).order('id', { ascending: true });
+      if (itemError) throw itemError;
+      if (!quoteItems?.length) { setError('This quotation has no items to load.'); return; }
+      window.localStorage.setItem(QUOTE_TO_POS_KEY, JSON.stringify(quotationSaleHandoff(selected, quoteItems)));
+      onOpenPOS?.();
+    } catch (failure) {
+      setError(readableError(failure, 'Could not open this quotation in POS.'));
+    } finally {
+      setBusyAction(false);
     }
-    if (!quoteItems?.length) {
-      setError('This quotation has no items to convert.');
-      return;
-    }
-    window.localStorage.setItem(QUOTE_TO_POS_KEY, JSON.stringify({
-      quoteId: selected.id,
-      quoteNo: selected.document_no,
-      customerId: selected.customer_id || '',
-      customerName: selected.party_name || '',
-      notes: selected.notes || '',
-      items: quoteItems
-    }));
-    setMessage(`${selected.document_no} loaded into POS. Complete payment there to save it as a sales invoice.`);
-    onOpenPOS?.();
   }
 
   async function convertReservationToInvoice() {
@@ -4751,7 +4737,7 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
   }
 
   const canConvertTransit = selected?.document_type === 'stock_in_transit' && selected?.status === 'in_transit';
-  const canConvertQuote = selected?.document_type === 'quotation' && !['converted', 'cancelled'].includes(selected?.status);
+  const canUseQuote = isReusableQuotation(selected);
   const canConvertReservation = selected?.document_type === 'reservation' && selected?.status === 'reserved';
   const canConvertUnconfirmed = isAdmin && selected?.document_type === 'unconfirmed_sale' && selected?.status === 'unconfirmed';
   const canApplyStock = selected && ['purchase', 'stock_in_transit'].includes(selected.document_type) && selected.status === 'draft';
@@ -4807,7 +4793,7 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
           <button className="toolbar-button" disabled={!selected || busyAction || !canDeleteSelected} title={selected?.document_type === 'invoice' && !canDeleteSelected ? 'Delete finalized sales documents permission required' : ''} onClick={deleteSelectedDocument}><span><NavigationIcon name="trash" /></span>Delete</button>
           {canApplyStock && <button className="toolbar-button" disabled={busyAction || !can('manage_inventory_documents')} onClick={applySelectedDocumentStock}><span>✓</span>Apply Stock</button>}
           {canConvertTransit && <button className="toolbar-button bright" disabled={busyAction || !can('manage_inventory_documents')} onClick={convertTransitToPurchase}><span>⇢</span>Convert to Purchase</button>}
-          {canConvertQuote && <button className="toolbar-button bright" disabled={busyAction || !can('pos_sales')} onClick={convertQuotationToInvoice}><span>⇢</span>Convert Quote to Sales</button>}
+          {canUseQuote && <button className="toolbar-button bright" disabled={busyAction || !can('pos_sales')} onClick={openQuotationInPos}><span>⇢</span>Use Quote in POS</button>}
           {canConvertReservation && <button className="toolbar-button bright" disabled={busyAction || !can('pos_sales')} onClick={convertReservationToInvoice}><span>⇢</span>Convert Reservation</button>}
           {canConvertReservation && <button className="toolbar-button" disabled={busyAction || !can('create_quotes')} onClick={cancelReservation}><span>×</span>Cancel Reservation</button>}
           {canConvertUnconfirmed && <button className="toolbar-button bright" disabled={busyAction} onClick={() => loadUnconfirmedSaleIntoPOS('unconfirmed_convert')}><span>✓</span>Confirm Sale</button>}
@@ -4935,12 +4921,12 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
             <tbody>
               {documents.map((document) => {
                 const name = documentPartyDisplayName(document);
-                const convertibleType = ['stock_in_transit', 'quotation', 'reservation', 'unconfirmed_sale'].includes(document.document_type);
+                const convertibleType = ['stock_in_transit', 'reservation', 'unconfirmed_sale'].includes(document.document_type);
                 const isConverted = convertibleType && document.status === 'converted';
                 const isAwaitingConversion = convertibleType && !['converted', 'cancelled'].includes(document.status);
                 const rowClassName = [selected?.id === document.id ? 'selected-row' : '', isConverted ? 'document-row-converted' : '', isAwaitingConversion ? 'document-row-awaiting-conversion' : ''].filter(Boolean).join(' ');
                 const paidStatus = paidStatusLabel(document);
-                const statusText = document.document_type === 'cod_order' ? codStatusLabel(document.status) : isConverted ? 'Converted ✓' : document.status;
+                const statusText = document.document_type === 'cod_order' ? codStatusLabel(document.status) : isConverted ? 'Converted ✓' : isReusableQuotation(document) ? '' : document.status;
                 const statusClass = String(statusText || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
                 return (
                   <tr key={document.id} className={rowClassName} onClick={() => selectDocument(document)}>
@@ -4952,7 +4938,7 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
                     <td>{document.user_name || '-'}</td>
                     <td>{document.payment_method_name || '-'}</td>
                     <td>{money(document.total_amount)}</td>
-                    <td><span className={`document-status-pill status-${statusClass}`}>{statusText}</span></td>
+                    <td>{statusText && <span className={`document-status-pill status-${statusClass}`}>{statusText}</span>}</td>
                     <td>{document.id.slice(0, 8)}</td>
                   </tr>
                 );
@@ -6931,7 +6917,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
       <div className="section-title-row">
         <div>
           <h3>{isEditing ? `Edit ${documentNo}` : isReservation ? 'New Reservation Order' : 'New Quotation'}</h3>
-          <p>{isReservation ? 'Reserves sellable stock for a named customer. An optional advance is recorded now and becomes customer credit for the final sale.' : 'Quotations save to Documents, do not need payment, and do not update stock. Convert the quotation to Sales when the customer confirms.'}</p>
+          <p>{isReservation ? 'Reserves sellable stock for a named customer. An optional advance is recorded now and becomes customer credit for the final sale.' : 'Saved quotations can be opened in POS for each sale. Select Use Quote in POS from Documents.'}</p>
         </div>
         <button className="secondary-button" onClick={onClose}>Close</button>
       </div>
@@ -7566,11 +7552,14 @@ async function downloadAccountingDocumentPdf(document, items = [], flows = [], c
   pdf.setFontSize(9);
   const metaY = margin + 27;
   pdf.text(`Date: ${fmtDate(document.document_date || document.created_at)}`, margin, metaY);
-  pdf.text(`Status: ${document.document_type === 'unconfirmed_sale' ? paidStatusLabel(document) : document.status || '-'}`, pageWidth / 2, metaY);
+  if (!isReusableQuotation(document)) {
+    pdf.text(`Status: ${document.document_type === 'unconfirmed_sale' ? paidStatusLabel(document) : document.status || '-'}`, pageWidth / 2, metaY);
+  }
   pdf.text(`${partyLabel}: ${partyName}`, margin, metaY + 5);
   let cursorY = metaY + 10;
-  if (document.notes) {
-    const noteLines = pdf.splitTextToSize(`Notes: ${document.notes}`, pageWidth - margin * 2);
+  const notes = printableDocumentNotes(document);
+  if (notes) {
+    const noteLines = pdf.splitTextToSize(`Notes: ${notes}`, pageWidth - margin * 2);
     pdf.setFillColor(244, 248, 250);
     pdf.rect(margin, cursorY, pageWidth - margin * 2, noteLines.length * 3.4 + 4, 'F');
     pdf.text(noteLines, margin + 2, cursorY + 4);
