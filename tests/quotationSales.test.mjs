@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isReusableQuotation, printableDocumentNotes, quotationSaleHandoff } from '../src/lib/quotationSales.js';
+import { lineDiscountMode, saleLineDiscountPayload } from '../src/lib/saleLineDiscount.js';
 
 test('draft and historical converted quotations are reusable, while cancelled quotes and other documents are not', () => {
   const quote = { document_type: 'quotation' };
@@ -32,4 +33,11 @@ test('printing historical quotations keeps their terms and hides the old invoice
   assert.equal(printableDocumentNotes(quote), 'Valid for 7 days.');
   assert.equal(printableDocumentNotes({ ...quote, document_type: 'invoice' }), quote.notes);
   assert.equal(printableDocumentNotes({ ...quote, status: 'draft' }), quote.notes);
+});
+
+test('editing a previously undiscounted line posts a fixed discount unless percent is selected', () => {
+  assert.equal(lineDiscountMode('none'), 'amount');
+  assert.deepEqual(saleLineDiscountPayload('none', '250'), { discount_type: 'amount', discount_value: 250 });
+  assert.deepEqual(saleLineDiscountPayload('percent', '5.5'), { discount_type: 'percent', discount_value: 5.5 });
+  assert.deepEqual(saleLineDiscountPayload('amount', 0), { discount_type: 'none', discount_value: 0 });
 });

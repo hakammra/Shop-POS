@@ -21,6 +21,7 @@ import { buildProfitMarginSummary } from './lib/profitMarginReport';
 import { applyPostingCosts, productIdsNeedingCostRefresh } from './lib/saleCostSnapshots';
 import { localCashReceipt, offlineCashBasket } from './lib/desktopOfflineSale';
 import { isReusableQuotation, printableDocumentNotes, quotationSaleHandoff } from './lib/quotationSales';
+import { lineDiscountMode, saleLineDiscountPayload } from './lib/saleLineDiscount';
 import * as XLSX from 'xlsx';
 import Storefront from './Storefront';
 
@@ -2431,10 +2432,11 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
 
   function recalcItem(item) {
     const gross = Number(item.qty || 0) * Number(item.unitPrice || 0);
-    const discount = item.discountType === 'percent'
+    const discountType = lineDiscountMode(item.discountType);
+    const discount = discountType === 'percent'
       ? Math.abs(gross) * (Number(item.discountValue || 0) / 100)
       : Number(item.discountValue || 0);
-    return { ...item, lineTotal: gross < 0 ? gross + discount : gross - discount };
+    return { ...item, discountType, lineTotal: gross < 0 ? gross + discount : gross - discount };
   }
 
   function updateItem(itemId, patch) {
@@ -2874,8 +2876,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
         qty: Number(item.qty || 0),
         unit_price: Number(item.unitPrice || 0),
         unit_cost: Number(item.unitCost || 0),
-        discount_type: item.discountValue ? item.discountType : 'none',
-        discount_value: Number(item.discountValue || 0),
+        ...saleLineDiscountPayload(item.discountType, item.discountValue),
         line_total: Number(item.lineTotal || 0)
       }));
       const { data: doc, error: quoteError } = await supabase.rpc('save_quotation_v24', {
@@ -3040,8 +3041,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
       qty: Number(item.qty || 0),
       unit_price: Number(item.unitPrice || 0),
       unit_cost: Number(item.unitCost || 0),
-      discount_type: item.discountValue ? item.discountType : 'none',
-      discount_value: Number(item.discountValue || 0),
+      ...saleLineDiscountPayload(item.discountType, item.discountValue),
       return_condition: item.isReturn ? item.returnCondition || 'sellable' : null,
       source_document_item_id: item.isReturn ? item.sourceDocumentItemId || null : null,
       return_reason: item.isReturn ? item.returnReason || null : null,
@@ -3362,7 +3362,7 @@ function POSScreen({ permissions = {}, isAdmin = false, appSettings = DEFAULT_AP
                   <label>Price<input type="number" disabled={!can('change_sale_price')} title={!can('change_sale_price') ? 'Price override permission required' : ''} value={item.unitPrice} onFocus={selectAllText} onChange={(e) => updateItem(item.id, { unitPrice: Number(e.target.value) })} /></label>
                   <label>Disc.<input type="number" disabled={!can('apply_discounts')} value={item.discountValue} onFocus={selectAllText} onChange={(e) => updateItem(item.id, { discountValue: Number(e.target.value) })} /></label>
                   <label>Type
-                    <select disabled={!can('apply_discounts')} value={item.discountType} onChange={(e) => updateItem(item.id, { discountType: e.target.value })}>
+                    <select disabled={!can('apply_discounts')} value={lineDiscountMode(item.discountType)} onChange={(e) => updateItem(item.id, { discountType: e.target.value })}>
                       <option value="amount">Amount</option>
                       <option value="percent">%</option>
                     </select>
@@ -6737,7 +6737,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
       qty: numberValue(item.qty, 1),
       unit_price: numberValue(item.unit_price),
       unit_cost: numberValue(item.unit_cost),
-      discount_type: item.discount_type || 'amount',
+      discount_type: lineDiscountMode(item.discount_type),
       discount_value: numberValue(item.discount_value),
       line_total: numberValue(item.line_total)
     }));
@@ -6862,8 +6862,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
         qty: numberValue(line.qty),
         unit_price: numberValue(line.unit_price),
         unit_cost: numberValue(line.unit_cost),
-        discount_type: numberValue(line.discount_value) ? line.discount_type : 'none',
-        discount_value: numberValue(line.discount_value),
+        ...saleLineDiscountPayload(line.discount_type, numberValue(line.discount_value)),
         line_total: quotationLineTotal(line)
       }));
 
@@ -6989,7 +6988,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
                       <td><input className="mini-input" type="number" step="0.001" value={line.qty} onFocus={selectAllText} onChange={(e) => updateLine(line.id, { qty: e.target.value })} /></td>
                       <td><input className="mini-input" type="number" step="0.01" value={line.unit_price} onFocus={selectAllText} onChange={(e) => updateLine(line.id, { unit_price: e.target.value })} /></td>
                       <td><input className="mini-input" type="number" step="0.01" value={line.discount_value} onFocus={selectAllText} onChange={(e) => updateLine(line.id, { discount_value: e.target.value })} /></td>
-                      <td><select value={line.discount_type} onChange={(e) => updateLine(line.id, { discount_type: e.target.value })}><option value="amount">Amount</option><option value="percent">%</option></select></td>
+                      <td><select value={lineDiscountMode(line.discount_type)} onChange={(e) => updateLine(line.id, { discount_type: e.target.value })}><option value="amount">Amount</option><option value="percent">%</option></select></td>
                       <td>{money(quotationLineTotal(line))}</td>
                       <td><button type="button" className="small-button danger" onClick={() => removeLine(line.id)}>Remove</button></td>
                     </tr>
