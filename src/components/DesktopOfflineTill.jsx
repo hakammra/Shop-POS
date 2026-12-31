@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase } from '../lib/supabaseClient';
 import { businessClock } from '../lib/businessClock';
 import { syncBusinessClock } from '../lib/syncBusinessClock';
+import { listenForOperatorActivity } from '../lib/operatorAutoLock';
 import './desktopOfflineTill.css';
 
 function errorText(error) {
@@ -127,14 +128,12 @@ export default function DesktopOfflineTill({ children }) {
     };
     window.addEventListener('online', checkConnection);
     window.addEventListener('offline', offline);
-    window.addEventListener('pointerdown', activity);
-    window.addEventListener('keydown', activity);
+    const stopListening = listenForOperatorActivity(window, activity);
     return () => {
       clearInterval(timer);
       window.removeEventListener('online', checkConnection);
       window.removeEventListener('offline', offline);
-      window.removeEventListener('pointerdown', activity);
-      window.removeEventListener('keydown', activity);
+      stopListening();
     };
   }, [api, checkConnection, refresh, sync]);
 

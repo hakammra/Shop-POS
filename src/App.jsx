@@ -22,6 +22,7 @@ import { applyPostingCosts, productIdsNeedingCostRefresh } from './lib/saleCostS
 import { localCashReceipt, offlineCashBasket } from './lib/desktopOfflineSale';
 import { isReusableQuotation, printableDocumentNotes, quotationSaleHandoff } from './lib/quotationSales';
 import { lineDiscountMode, saleLineDiscountPayload } from './lib/saleLineDiscount';
+import { startOperatorAutoLock } from './lib/operatorAutoLock';
 import * as XLSX from 'xlsx';
 import Storefront from './Storefront';
 
@@ -753,11 +754,15 @@ function PosApplication({ desktop } = {}) {
     supabase.rpc('ensure_daily_app_backup_v31').then(() => {});
   }, [session?.user?.id]);
 
+  function clearActiveOperator() {
+    setActiveStaff(null);
+    setSecurityState((current) => ({ ...(current || {}), active_staff: null }));
+  }
+
   async function lockPos() {
     if (desktop) {
       if (activeStaff) window.localStorage.setItem(desktopLockPendingKey, '1');
-      setActiveStaff(null);
-      setSecurityState((current) => ({ ...(current || {}), active_staff: null }));
+      clearActiveOperator();
       await desktop.lock();
       if (desktopConnected) {
         const { error } = await supabase.rpc('lock_pos_staff_session_v38').abortSignal(AbortSignal.timeout(5000));
@@ -765,9 +770,8 @@ function PosApplication({ desktop } = {}) {
       }
       return;
     }
-    await supabase.rpc('lock_pos_staff_session_v38');
-    setActiveStaff(null);
-    setSecurityState((current) => ({ ...(current || {}), active_staff: null }));
+    clearActiveOperator();
+    await supabase.rpc('lock_pos_staff_session_v38').abortSignal(AbortSignal.timeout(5000));
   }
 
   async function logoutDevice() {
@@ -778,41 +782,17 @@ function PosApplication({ desktop } = {}) {
 
   useEffect(() => {
     if (!activeStaff?.id) return undefined;
-    let lastActivityAt = Date.now();
-    let lastServerTouchAt = Date.now();
-    let lockStarted = false;
     const autoLockMs = Math.max(Number(securityState?.auto_lock_minutes || 5), 1) * 60 * 1000;
-
-    const registerActivity = () => {
-      lastActivityAt = Date.now();
-      if ((!desktop || desktopConnected) && Date.now() - lastServerTouchAt >= 45000) {
-        lastServerTouchAt = Date.now();
-        supabase.rpc('touch_pos_staff_session_v38').then(({ error }) => {
-          if (error && !lockStarted && !(desktop && isDesktopConnectionError(error))) {
-            lockStarted = true;
-            setActiveStaff(null);
-            setSecurityState((current) => ({ ...(current || {}), active_staff: null }));
-          }
-        });
-      }
-    };
-
-    const interval = window.setInterval(() => {
-      if (!lockStarted && Date.now() - lastActivityAt >= autoLockMs) {
-        lockStarted = true;
-        lockPos();
-      }
-    }, 1000);
-    window.addEventListener('pointerdown', registerActivity, { passive: true });
-    window.addEventListener('keydown', registerActivity);
-    window.addEventListener('touchstart', registerActivity, { passive: true });
-    return () => {
-      window.clearInterval(interval);
-      window.removeEventListener('pointerdown', registerActivity);
-      window.removeEventListener('keydown', registerActivity);
-      window.removeEventListener('touchstart', registerActivity);
-    };
-  }, [activeStaff?.id, securityState?.auto_lock_minutes, desktopConnected]);
+    return startOperatorAutoLock({
+      target: window,
+      idleMs: autoLockMs,
+      renew: !desktop || desktopConnected
+        ? (signal) => supabase.rpc('touch_pos_staff_session_v38').abortSignal(signal)
+        : undefined,
+      onIdle: lockPos,
+      onSessionEnded: clearActiveOperator
+    });
+  }, [activeStaff?.id, securityState?.auto_lock_minutes, desktopConnected, session?.user?.id]);
 
   useEffect(() => {
     if (!session?.user?.id || !activeStaff?.id) return undefined;
