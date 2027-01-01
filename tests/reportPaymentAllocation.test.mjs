@@ -64,3 +64,47 @@ test('filtering one payment method does not fabricate balance allocation', () =>
   assert.equal(rows[0].total, 4000);
   assert.equal(rows[0].amounts[BALANCE_APPLIED_KEY], undefined);
 });
+
+test('the store credit filter reports the 7500 allocation using the full 16500 invoice split', () => {
+  const sale = { ...customer, total_amount: 16500, paid_amount: 16500 };
+  const flows = [cash(sale.id, 9000)];
+  for (const storeCreditId of ['store-credit', BALANCE_APPLIED_KEY]) {
+    const { rows, balanceAppliedTotals } = buildPaymentAllocationRows({
+      ...saleOptions(sale, flows, storeCreditId), includeBalanceApplied: true
+    });
+    assert.equal(rows[0].amounts.cash, undefined);
+    assert.equal(rows[0].amounts[UNPAID_BALANCE_KEY], undefined);
+    assert.equal(rows[0].amounts[BALANCE_APPLIED_KEY], 7500);
+    assert.equal(rows[0].total, 7500);
+    assert.deepEqual(balanceAppliedTotals, { entries: 1, amount: 7500 });
+  }
+  const all = buildPaymentAllocationRows(saleOptions(sale, flows));
+  assert.equal(all.rows[0].total, 16500);
+  assert.deepEqual(all.balanceAppliedTotals, { entries: 1, amount: 7500 });
+  const credit = buildPaymentAllocationRows(saleOptions(sale, flows, 'credit'));
+  assert.equal(credit.rows.length, 0);
+  assert.deepEqual(credit.balanceAppliedTotals, { entries: 0, amount: 0 });
+});
+
+test('recorded store credit and unpaid credit are not counted again as applied credit', () => {
+  const document = { ...customer, paid_amount: 4000 };
+  const storeCredit = { document_id: document.id, payment_method_id: 'store-credit', payment_methods: { name: 'Store Credit' }, amount: 1000, entry_type: 'non_cash' };
+  const flows = [cash(document.id, 4000), storeCredit];
+  const recorded = buildPaymentAllocationRows({ ...saleOptions(document, flows, 'store-credit'), includeBalanceApplied: true });
+  assert.equal(recorded.rows[0].total, 1000);
+  assert.equal(recorded.rows[0].amounts['store-credit'], 1000);
+  assert.deepEqual(recorded.balanceAppliedTotals, { entries: 0, amount: 0 });
+
+  const unpaid = buildPaymentAllocationRows({ ...saleOptions(document, [flows[0]], 'store-credit'), includeBalanceApplied: true });
+  assert.equal(unpaid.rows.length, 0);
+  assert.deepEqual(unpaid.balanceAppliedTotals, { entries: 0, amount: 0 });
+});
+
+test('a refund applied against a customer balance reduces the store credit total', () => {
+  const refund = { ...customer, total_amount: -500, paid_amount: 500 };
+  const { rows, balanceAppliedTotals } = buildPaymentAllocationRows({
+    ...saleOptions(refund, [cash(refund.id, 100, 'cash_out')], 'store-credit'), includeBalanceApplied: true
+  });
+  assert.equal(rows[0].total, -400);
+  assert.deepEqual(balanceAppliedTotals, { entries: 1, amount: -400 });
+});

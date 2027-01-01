@@ -12325,6 +12325,13 @@ function ReportsPage() {
   const customerMap = useMemo(() => new Map(customers.map((row) => [row.id, row])), [customers]);
   const supplierMap = useMemo(() => new Map(suppliers.map((row) => [row.id, row])), [suppliers]);
   const documentMap = useMemo(() => new Map(documents.map((row) => [row.id, row])), [documents]);
+  const salesPaymentReport = activeReport === 'payment_types' || activeReport === 'payment_types_customers';
+  const isStoreCreditMethod = (method) => method?.name?.trim().toLowerCase() === 'store credit';
+  const reportPaymentMethods = salesPaymentReport && !paymentMethods.some(isStoreCreditMethod)
+    ? [...paymentMethods, { id: BALANCE_APPLIED_KEY, name: 'Store Credit' }]
+    : paymentMethods;
+  const selectedReportPaymentMethod = reportPaymentMethods.find((method) => method.id === paymentMethodId);
+  const showCustomerCreditUsed = !paymentMethodId || (salesPaymentReport && isStoreCreditMethod(selectedReportPaymentMethod));
   const salesDocuments = documents.filter((row) => ['invoice', 'refund'].includes(row.document_type)
     && !['cancelled', 'void', 'voided'].includes(String(row.status || '').toLowerCase())
     && (!customerId || row.customer_id === customerId));
@@ -12337,13 +12344,8 @@ function ReportsPage() {
   const purchaseItems = items.filter((row) => purchaseDocumentIds.has(row.document_id));
   const { salesRevenue, salesCost, salesProfit, returnedSales, returnedProfitImpact, productPerformance } = buildProfitMarginSummary(salesItems);
   const purchasedProducts = reportGroup(purchaseItems, (row) => row.product_id || `${row.item_code}|${row.description}`, (row, key) => ({ id: key, item_code: row.item_code || '-', description: row.description || '-', qty: 0, value: 0 }), (current, row) => { current.qty += numberValue(row.qty); current.value += numberValue(row.line_total) || numberValue(row.qty) * numberValue(row.unit_cost); }).sort((a, b) => b.value - a.value);
-  const invoicePaymentFlows = documentFlows.filter((flow) => {
-    const doc = documentMap.get(flow.document_id);
-    if (!salesDocumentIds.has(flow.document_id)) return false;
-    if (customerId && doc.customer_id !== customerId) return false;
-    if (paymentMethodId && flow.payment_method_id !== paymentMethodId) return false;
-    return true;
-  });
+  const salesPaymentFlows = documentFlows.filter((flow) => salesDocumentIds.has(flow.document_id));
+  const invoicePaymentFlows = paymentMethodId ? salesPaymentFlows.filter((flow) => flow.payment_method_id === paymentMethodId) : salesPaymentFlows;
   const paymentTypeRows = reportGroup(invoicePaymentFlows, (row) => row.payment_method_id || row.account_name || 'unknown', (row, key) => ({ id: key, method: row.payment_methods?.name || row.account_name || 'Unknown', transactions: 0, collected: 0, refunded: 0, credit: 0 }), (current, row) => { current.transactions += 1; if (row.entry_type === 'cash_in') current.collected += numberValue(row.amount); else if (row.entry_type === 'cash_out') current.refunded += numberValue(row.amount); else current.credit += signedPaymentAmount(row, 'sales', documentMap.get(row.document_id)?.total_amount); }).sort((a, b) => b.collected - a.collected);
   const purchasePaymentFlows = documentFlows.filter((flow) => {
     const doc = documentMap.get(flow.document_id);
@@ -12369,9 +12371,10 @@ function ReportsPage() {
     map.set(row.document_id, names);
     return map;
   }, new Map());
-  const { methods: paymentPivotMethods, rows: paymentCustomerRows } = buildPaymentAllocationRows({
-    documents: salesDocuments, flows: invoicePaymentFlows, partyKey: (doc) => doc.customer_id || 'walk-in',
-    partyName: (doc) => customerMap.get(doc.customer_id)?.name || 'Walk-in customer', paymentMethodId
+  const { methods: paymentPivotMethods, rows: paymentCustomerRows, balanceAppliedTotals: customerCreditUsed } = buildPaymentAllocationRows({
+    documents: salesDocuments, flows: salesPaymentFlows, partyKey: (doc) => doc.customer_id || 'walk-in',
+    partyName: (doc) => customerMap.get(doc.customer_id)?.name || 'Walk-in customer',
+    paymentMethodId, includeBalanceApplied: showCustomerCreditUsed
   });
   const { methods: purchasePivotMethods, rows: purchaseSupplierRows } = buildPaymentAllocationRows({
     documents: purchaseDocuments, flows: purchasePaymentFlows, documentType: 'purchase',
@@ -12411,7 +12414,37 @@ function ReportsPage() {
       footer: { description: 'Total', cost: reportAmount(salesCost), sales: reportAmount(salesRevenue), profit: reportAmount(salesProfit), margin: salesRevenue ? formatPercent((salesProfit / salesRevenue) * 100) : '0.00%' },
       rows: productPerformance
     };
-    if (activeReport === 'payment_types') return { title: 'Payment Types', description: 'Payment entries attached to sales documents dated in this period. Existing customer credit and unpaid balances appear separately in Payment Types by Customers.', totals: [['Collected', money(paymentTypeRows.reduce((sum, row) => sum + row.collected, 0))], ['Refunded', money(paymentTypeRows.reduce((sum, row) => sum + row.refunded, 0))], ['Credit', money(paymentTypeRows.reduce((sum, row) => sum + row.credit, 0))]], columns: [{ key: 'method', label: 'Payment Type' }, { key: 'transactions', label: 'Entries' }, { key: 'collected', label: 'Collected', render: (row) => money(row.collected) }, { key: 'refunded', label: 'Refunded', render: (row) => money(row.refunded) }, { key: 'credit', label: 'Credit', render: (row) => money(row.credit) }, { key: 'net', label: 'Net Collected', render: (row) => money(row.collected - row.refunded) }], rows: paymentTypeRows };
+    if (activeReport === 'payment_types') {
+      const rows = [...paymentTypeRows];
+      if (customerCreditUsed.entries) {
+        rows.push({
+          id: BALANCE_APPLIED_KEY, method: 'Customer credit used', transactions: customerCreditUsed.entries,
+          collected: 0, refunded: 0, credit: 0, creditUsed: customerCreditUsed.amount
+        });
+      }
+      return {
+        title: 'Payment Types',
+        description: 'Payments attached to sales dated in the period. Customer credit used settles a sale using an existing balance and is shown separately from collections.',
+        totals: [
+          ['Collected', money(paymentTypeRows.reduce((sum, row) => sum + row.collected, 0))],
+          ['Refunded', money(paymentTypeRows.reduce((sum, row) => sum + row.refunded, 0))],
+          ['Recorded Credit', money(paymentTypeRows.reduce((sum, row) => sum + row.credit, 0))],
+          ...(showCustomerCreditUsed ? [['Customer credit used', money(customerCreditUsed.amount)]] : [])
+        ],
+        columns: [
+          { key: 'method', label: 'Payment Type' },
+          { key: 'transactions', label: 'Entries' },
+          { key: 'collected', label: 'Collected', render: (row) => money(row.collected), className: 'report-number' },
+          { key: 'refunded', label: 'Refunded', render: (row) => money(row.refunded), className: 'report-number' },
+          { key: 'credit', label: 'Recorded Credit', render: (row) => money(row.credit), className: 'report-number' },
+          ...(showCustomerCreditUsed ? [{
+            key: 'creditUsed', label: 'Credit Used', render: (row) => row.id === BALANCE_APPLIED_KEY ? money(row.creditUsed) : '', className: 'report-number'
+          }] : []),
+          { key: 'net', label: 'Net Collected', render: (row) => money(row.collected - row.refunded), className: 'report-number' }
+        ],
+        rows
+      };
+    }
     if (activeReport === 'customer_balance_payments') return {
       title: 'Customer Balance Payments',
       description: 'Payments received against customer balances during the selected period. Uses the payment-document date; original invoice payments and refunds are excluded.',
@@ -12429,16 +12462,18 @@ function ReportsPage() {
           render: (row) => numberValue(row.amounts[method.key]) ? reportAmount(row.amounts[method.key]) : '',
           className: 'report-number'
         })),
+        ...(showCustomerCreditUsed ? [
+          { key: BALANCE_APPLIED_KEY, label: 'Customer credit used', render: (row) => numberValue(row.amounts[BALANCE_APPLIED_KEY]) ? reportAmount(row.amounts[BALANCE_APPLIED_KEY]) : '', className: 'report-number' }
+        ] : []),
         ...(!paymentMethodId ? [
-          { key: BALANCE_APPLIED_KEY, label: 'Customer credit used', render: (row) => numberValue(row.amounts[BALANCE_APPLIED_KEY]) ? reportAmount(row.amounts[BALANCE_APPLIED_KEY]) : '', className: 'report-number' },
           { key: UNPAID_BALANCE_KEY, label: 'Unpaid / balance', render: (row) => numberValue(row.amounts[UNPAID_BALANCE_KEY]) ? reportAmount(row.amounts[UNPAID_BALANCE_KEY]) : '', className: 'report-number' }
         ] : []),
         { key: 'total', label: 'Total', render: (row) => reportAmount(row.total), className: 'report-number' }
       ];
       const footer = { party: 'Total', total: reportAmount(paymentCustomerRows.reduce((sum, row) => sum + row.total, 0)) };
       paymentPivotMethods.forEach((method) => { footer[`method_${method.key}`] = reportAmount(paymentCustomerRows.reduce((sum, row) => sum + numberValue(row.amounts[method.key]), 0)); });
+      if (showCustomerCreditUsed) footer[BALANCE_APPLIED_KEY] = reportAmount(customerCreditUsed.amount);
       if (!paymentMethodId) {
-        footer[BALANCE_APPLIED_KEY] = reportAmount(paymentCustomerRows.reduce((sum, row) => sum + numberValue(row.amounts[BALANCE_APPLIED_KEY]), 0));
         footer[UNPAID_BALANCE_KEY] = reportAmount(paymentCustomerRows.reduce((sum, row) => sum + numberValue(row.amounts[UNPAID_BALANCE_KEY]), 0));
       }
       const allocatedTotal = paymentCustomerRows.reduce((sum, row) => sum + row.total, 0);
@@ -12542,7 +12577,7 @@ function ReportsPage() {
         title: selectedReport.printTitle || selectedReport.title,
         company: companySettings.shop_name || 'Computer Shop',
         period: `${fmtDate(period.from)} - ${fmtDate(period.to)}`,
-        filters: [[reportPartyTitle, reportPartyLabel], ['Payment type', paymentMethodId ? paymentMethods.find((method) => method.id === paymentMethodId)?.name : 'All']],
+        filters: [[reportPartyTitle, reportPartyLabel], ['Payment type', selectedReportPaymentMethod?.name || 'All']],
         totals: selectedReport.totals || [],
         columns: selectedReport.columns.map((column) => ({ label: column.label, numeric: column.className === 'report-number' })),
         rows: selectedReport.rows.map((row) => selectedReport.columns.map((column) => valueForPdf(column, row))),
@@ -12606,7 +12641,7 @@ function ReportsPage() {
             {CUSTOMER_REPORT_FILTERS.has(activeReport) && <label>Customer<select value={customerId} onChange={(event) => setCustomerId(event.target.value)}><option value="">All customers</option>{customers.map((customer) => <option key={customer.id} value={customer.id}>{customer.name}{customer.phone ? ` · ${customer.phone}` : ''}</option>)}</select></label>}
             {BALANCE_REPORT_FILTERS.has(activeReport) && <label>Customer / Supplier<select value={customerId} onChange={(event) => setCustomerId(event.target.value)}><option value="">All profiles</option>{customers.map((customer) => <option key={customer.id} value={customer.id}>{customer.name}{customer.phone ? ` · ${customer.phone}` : ''}</option>)}</select></label>}
             {SUPPLIER_REPORT_FILTERS.has(activeReport) && <label>Supplier<select value={supplierId} onChange={(event) => setSupplierId(event.target.value)}><option value="">All suppliers</option>{suppliers.map((supplier) => <option key={supplier.id} value={supplier.id}>{supplier.name}</option>)}</select></label>}
-            {PAYMENT_REPORT_FILTERS.has(activeReport) && <label>Payment Type<select value={paymentMethodId} onChange={(event) => setPaymentMethodId(event.target.value)}><option value="">All payment types</option>{paymentMethods.map((method) => <option key={method.id} value={method.id}>{method.name}</option>)}</select></label>}
+            {PAYMENT_REPORT_FILTERS.has(activeReport) && <label>Payment Type<select value={paymentMethodId} onChange={(event) => setPaymentMethodId(event.target.value)}><option value="">All payment types</option>{reportPaymentMethods.map((method) => <option key={method.id} value={method.id}>{method.name}</option>)}</select></label>}
           </div>
           <div className="report-date-card"><span className="report-calendar-icon" aria-hidden="true" /><div><span>Date range</span><strong>{fmtDate(period.from)} – {fmtDate(period.to)}</strong></div></div>
           <div className="report-filter-actions"><button type="button" className="primary-button" disabled={!activeReport} onClick={() => setReportVisible(true)}>Show Report</button><button type="button" className="secondary-button" disabled={!activeReport || loading} onClick={saveSelectedReportPdf}>Save PDF</button><button type="button" className="secondary-button" disabled={!activeReport} onClick={printSelectedReport}>Print</button></div>

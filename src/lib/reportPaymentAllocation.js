@@ -25,7 +25,8 @@ export function buildPaymentAllocationRows({
   documentType = 'sales',
   partyKey,
   partyName,
-  paymentMethodId = ''
+  paymentMethodId = '',
+  includeBalanceApplied = !paymentMethodId
 }) {
   const byDocument = new Map();
   for (const flow of flows) {
@@ -36,42 +37,65 @@ export function buildPaymentAllocationRows({
 
   const methods = new Map();
   const parties = new Map();
+  const balanceAppliedTotals = { entries: 0, amount: 0 };
   for (const document of documents) {
-    const key = partyKey(document);
-    const documentFlows = (byDocument.get(document.id) || []).filter((flow) => !paymentMethodId || flow.payment_method_id === paymentMethodId);
-    if (paymentMethodId && !documentFlows.length) continue;
-    const current = parties.get(key) || { id: key, party: partyName(document), amounts: {}, total: 0, documentTotal: 0, documents: 0 };
-    let recorded = 0;
-    let paidTowardDocument = 0;
-    const direction = amount(document.total_amount) < 0 ? -1 : 1;
+    const documentTotal = amount(document.total_amount);
+    const direction = documentTotal < 0 ? -1 : 1;
+    const signedFlows = (byDocument.get(document.id) || []).map((flow) => ({
+      flow, signed: signedPaymentAmount(flow, documentType, documentTotal)
+    }));
+    const visibleFlows = paymentMethodId ? signedFlows.filter(({ flow }) => flow.payment_method_id === paymentMethodId) : signedFlows;
+    let balanceApplied = 0;
+    let unpaid = 0;
+    if (includeBalanceApplied || !paymentMethodId) {
+      // A filtered report still needs every payment on the bill to calculate applied credit.
+      let recorded = 0;
+      let paidTowardDocument = 0;
+      for (const { flow, signed } of signedFlows) {
+        recorded = round(recorded + signed);
+        if (flow.entry_type !== 'non_cash' && signed * direction > 0) {
+          paidTowardDocument = round(paidTowardDocument + Math.abs(signed));
+        }
+      }
+      const gap = round(documentTotal - recorded);
+      const possibleApplied = Math.max(amount(document.paid_amount) - paidTowardDocument, 0);
+      if (includeBalanceApplied && gap * direction > 0) {
+        balanceApplied = direction * Math.min(Math.abs(gap), possibleApplied);
+      }
+      unpaid = round(gap - balanceApplied);
+    }
+    if (paymentMethodId && !visibleFlows.length && !balanceApplied) continue;
 
-    for (const flow of documentFlows) {
+    const key = partyKey(document);
+    const current = parties.get(key) || { id: key, party: partyName(document), amounts: {}, total: 0, documentTotal: 0, documents: 0 };
+    for (const { flow, signed } of visibleFlows) {
       const methodKey = flow.payment_method_id || `account:${flow.account_name || 'unknown'}`;
       if (!methods.has(methodKey)) methods.set(methodKey, { key: methodKey, name: flow.payment_methods?.name || flow.account_name || 'Unknown' });
-      const signed = signedPaymentAmount(flow, documentType, amount(document.total_amount));
       current.amounts[methodKey] = round(amount(current.amounts[methodKey]) + signed);
       current.total = round(current.total + signed);
-      recorded = round(recorded + signed);
-      if (flow.entry_type !== 'non_cash' && signed * direction > 0) paidTowardDocument = round(paidTowardDocument + Math.abs(signed));
     }
 
-    if (!paymentMethodId) {
-      const gap = round(amount(document.total_amount) - recorded);
-      const possibleApplied = Math.max(amount(document.paid_amount) - paidTowardDocument, 0);
-      const balanceApplied = gap * direction > 0 ? direction * Math.min(Math.abs(gap), possibleApplied) : 0;
-      const unpaid = round(gap - balanceApplied);
+    if (includeBalanceApplied) {
       current.amounts[BALANCE_APPLIED_KEY] = round(amount(current.amounts[BALANCE_APPLIED_KEY]) + balanceApplied);
+      current.total = round(current.total + balanceApplied);
+      if (balanceApplied) {
+        balanceAppliedTotals.entries += 1;
+        balanceAppliedTotals.amount = round(balanceAppliedTotals.amount + balanceApplied);
+      }
+    }
+    if (!paymentMethodId) {
       current.amounts[UNPAID_BALANCE_KEY] = round(amount(current.amounts[UNPAID_BALANCE_KEY]) + unpaid);
-      current.total = round(current.total + balanceApplied + unpaid);
+      current.total = round(current.total + unpaid);
     }
 
-    current.documentTotal = round(current.documentTotal + amount(document.total_amount));
+    current.documentTotal = round(current.documentTotal + documentTotal);
     current.documents += 1;
     parties.set(key, current);
   }
 
   return {
     methods: [...methods.values()].sort((a, b) => a.name.localeCompare(b.name)),
-    rows: [...parties.values()].sort((a, b) => a.party.localeCompare(b.party))
+    rows: [...parties.values()].sort((a, b) => a.party.localeCompare(b.party)),
+    balanceAppliedTotals
   };
 }
