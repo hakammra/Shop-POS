@@ -23,6 +23,7 @@ import { localCashReceipt, offlineCashBasket } from './lib/desktopOfflineSale';
 import { isReusableQuotation, printableDocumentNotes, quotationSaleHandoff } from './lib/quotationSales';
 import { lineDiscountMode, saleLineDiscountPayload } from './lib/saleLineDiscount';
 import { startOperatorAutoLock } from './lib/operatorAutoLock';
+import { remainingPurchasePayment } from './lib/purchasePayments';
 import * as XLSX from 'xlsx';
 import Storefront from './Storefront';
 
@@ -201,6 +202,10 @@ const STOCK_FILTERS = [
 ];
 
 const DOCUMENT_DRAFT_TABS_KEY = 'computer_shop_document_draft_tabs_v18';
+const PERSISTED_DOCUMENT_TAB_KINDS = new Set([
+  'new_purchase_like', 'quotation_document', 'trade_in_intake', 'stock_adjustment',
+  'stock_condition_transfer', 'consignment_document', 'reservation_document', 'job_intake', 'cod_order', 'edit_document'
+]);
 const PRODUCT_FORM_DRAFT_KEY = 'computer_shop_product_form_draft_v1';
 const POS_DRAFTS_KEY = 'computer_shop_pos_bill_drafts_v16';
 const QUOTE_TO_POS_KEY = 'computer_shop_quote_to_pos_invoice_v23';
@@ -3892,7 +3897,7 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
   const addMenuRef = useRef(null);
   const [documentTabs, setDocumentTabs] = useState(() => {
     const savedTabs = safeReadJson(DOCUMENT_DRAFT_TABS_KEY, []);
-    const draftTabs = Array.isArray(savedTabs) ? savedTabs.filter((tab) => tab.id && (tab.kind === 'new_purchase_like' || tab.kind === 'trade_in_intake' || tab.kind === 'stock_adjustment' || tab.kind === 'stock_condition_transfer' || tab.kind === 'consignment_document' || tab.kind === 'reservation_document' || tab.kind === 'job_intake' || tab.kind === 'cod_order' || tab.kind === 'edit_document') && canManageDocumentType(tab.documentType || tab.document?.document_type)) : [];
+    const draftTabs = Array.isArray(savedTabs) ? savedTabs.filter((tab) => tab.id && PERSISTED_DOCUMENT_TAB_KINDS.has(tab.kind) && canManageDocumentType(tab.documentType || tab.document?.document_type)) : [];
     return [{ id: 'view', kind: 'view', label: 'View documents' }, ...draftTabs];
   });
   const [activeDocumentTabId, setActiveDocumentTabId] = useState('view');
@@ -3971,7 +3976,7 @@ function DocumentsPage({ permissions = {}, isAdmin = false, assistantTarget = nu
 
   useEffect(() => {
     const draftTabs = documentTabs
-      .filter((tab) => tab.kind === 'new_purchase_like' || tab.kind === 'trade_in_intake' || tab.kind === 'stock_adjustment' || tab.kind === 'stock_condition_transfer' || tab.kind === 'consignment_document' || tab.kind === 'reservation_document' || tab.kind === 'job_intake' || tab.kind === 'cod_order' || tab.kind === 'edit_document')
+      .filter((tab) => PERSISTED_DOCUMENT_TAB_KINDS.has(tab.kind))
       .map((tab) => ({
         id: tab.id,
         kind: tab.kind,
@@ -5368,11 +5373,6 @@ function paidMethodAmount(lines = []) {
     .reduce((sum, line) => sum + numberValue(line.amount), 0);
 }
 
-function totalPaymentLines(lines = []) {
-  return lines.reduce((sum, line) => sum + numberValue(line.amount), 0);
-}
-
-
 function PurchaseDocumentForm({ documentType: requestedDocumentType, document = null, tabId = '', onClose, onSaved, onNumberReady }) {
   const isEditing = Boolean(document?.id);
   const rawSavedDraft = tabId ? safeReadJson(documentDraftKey(tabId), null) : null;
@@ -5420,13 +5420,16 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
-  const total = isTransit ? numberValue(transitGoodsTotal) : lines.reduce((sum, line) => sum + numberValue(line.line_total), 0);
+  const total = isTransit ? roundMoney(numberValue(transitGoodsTotal)) : roundMoney(lines.reduce((sum, line) => (
+    sum + (line.product_id && numberValue(line.qty) > 0 ? roundMoney(numberValue(line.qty) * numberValue(line.unit_cost)) : 0)
+  ), 0));
   const paidOut = paidMethodAmount(paymentLines);
-  const paymentLineTotalValue = totalPaymentLines(paymentLines);
+  const paymentRoom = Math.max(remainingPurchasePayment(total, paymentLines), 0);
   const balance = total - paidOut;
   const partyDelta = -total + paidOut;
   const selectedParty = suppliers.find((row) => (partyCustomerId && row.customer_id === partyCustomerId) || (supplierId && row.supplier_id === supplierId));
   const previousOutstanding = selectedParty ? numberValue(selectedParty.due_balance) - numberValue(selectedParty.store_credit_balance) : 0;
+  const suggestedPaidAmount = Math.min(paymentRoom, Math.max(roundMoney(total - Math.max(previousOutstanding, 0) - paidOut), 0));
   const finalOutstandingAfterSave = previousOutstanding + partyDelta;
   const filteredSupplierChoices = suppliers.filter((party) => {
     const text = `${party.name || ''} ${party.phone || ''} ${party.address || ''}`.toLowerCase();
@@ -5707,19 +5710,23 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
     setLines(next.length ? next : [emptyPurchaseLine()]);
   }
 
-  function addPaymentLine(method, amountOverride = null) {
+  function addPaymentLine(method) {
     if (!method) return;
     if (method.is_paid_method === false && !supplierId && !partyCustomerId) {
       setError('Select a supplier/customer profile before putting this purchase on Credit.');
       setSupplierMenuOpen(true);
       return;
     }
-    const fullSettlementTarget = Math.max(total - previousOutstanding, 0);
-    const remaining = Math.max(fullSettlementTarget - paidMethodAmount(paymentLines), 0);
-    const creditRemaining = Math.max(total - totalPaymentLines(paymentLines), 0);
-    const suggestedAmount = method.is_paid_method === false ? creditRemaining : remaining;
-    const amount = Number(amountOverride !== null ? amountOverride : paymentAmountInput || suggestedAmount || 0);
-    if (amount <= 0) return;
+    if (total <= 0) { setError('Enter the purchase total before adding payment.'); return; }
+    if (paymentRoom <= 0) {
+      setError('The full purchase amount is already allocated. Remove or reduce a payment or credit line first.');
+      return;
+    }
+    const suggestedAmount = method.is_paid_method === false ? paymentRoom : suggestedPaidAmount;
+    const requestedAmount = roundMoney(numberValue(paymentAmountInput || suggestedAmount));
+    const amount = Math.min(requestedAmount, paymentRoom);
+    if (amount <= 0) { setError('Enter an amount greater than zero for this payment.'); return; }
+    setError(requestedAmount > paymentRoom ? 'Payment was limited to the remaining purchase amount.' : '');
     if (method.requires_cheque_details) {
       setPendingPurchaseCheque({ method, amount });
       setPurchaseChequeDraft({ cheque_number: '', cheque_date: todayInputDate(), cheque_bank_name: '' });
@@ -5741,6 +5748,11 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
     event.preventDefault();
     if (!pendingPurchaseCheque || !purchaseChequeDraft.cheque_number.trim() || !purchaseChequeDraft.cheque_date) return;
     const { method, amount } = pendingPurchaseCheque;
+    if (amount > paymentRoom) {
+      setPendingPurchaseCheque(null);
+      setError('The cheque exceeds the remaining purchase amount. Review the payment split.');
+      return;
+    }
     setPaymentLines((current) => [...current, {
       id: createClientId(), paymentMethodId: method.id, paymentMethodName: method.name, amount,
       isPaidMethod: true, affectsCashflow: true, chequeNumber: purchaseChequeDraft.cheque_number.trim(),
@@ -5748,6 +5760,13 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
     }]);
     setPaymentAmountInput('');
     setPendingPurchaseCheque(null);
+  }
+
+  function changePurchasePayment(lineId, value) {
+    const limit = Math.max(remainingPurchasePayment(total, paymentLines, lineId), 0);
+    const amount = Math.max(roundMoney(numberValue(value)), 0);
+    setPaymentLines((current) => current.map((line) => line.id === lineId ? { ...line, amount: Math.min(amount, limit) } : line));
+    setError(amount > limit ? 'A payment or credit line cannot exceed the remaining purchase amount.' : '');
   }
 
   async function saveDocument(event) {
@@ -5787,13 +5806,17 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
         source_line_id: line.id,
         payment_method_id: line.paymentMethodId,
         payment_method_name: line.paymentMethodName,
-        amount: numberValue(line.amount),
+        amount: roundMoney(numberValue(line.amount)),
         direction: 'out',
         cheque_number: line.chequeNumber || null,
         cheque_date: line.chequeDate || null,
         cheque_bank_name: line.chequeBankName || null
       })).filter((line) => line.payment_method_id && line.amount > 0);
       if (!validPaymentLines.length) throw new Error('Add at least one valid payment line.');
+      if (remainingPurchasePayment(total, validPaymentLines) < 0) {
+        setShowPaymentPanel(true);
+        throw new Error('Payments and credit exceed the purchase total. Reduce the split before saving. Record payments for older bills from Customers & Suppliers.');
+      }
 
       const header = {
         document_no: documentNo.trim(),
@@ -5997,6 +6020,8 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
                 <button type="button" className="danger-button" onClick={() => setShowPaymentPanel(false)}>Close</button>
               </div>
 
+              {error && <div className="error-box" role="alert">{error}</div>}
+
               <div className="payment-screen-summary cards-4">
                 <StatCard label={isTransit ? 'Goods amount' : 'Purchase total'} value={money(total)} />
                 <StatCard label="Paid now" value={money(paidOut)} />
@@ -6007,9 +6032,9 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
 
               <div className="purchase-payment-entry">
                 <label>Amount for next payment
-                  <input type="number" min="0.01" step="0.01" value={paymentAmountInput} onFocus={selectAllText} onChange={(e) => setPaymentAmountInput(e.target.value)} placeholder={String(Math.max(total - previousOutstanding - paidOut, 0) || Math.max(total - paymentLineTotalValue, 0))} autoFocus />
+                  <input type="number" step="0.01" value={paymentAmountInput} onFocus={selectAllText} onChange={(e) => setPaymentAmountInput(e.target.value)} placeholder={String(paymentRoom)} autoFocus />
                 </label>
-                <div><strong>{paymentAmountInput ? money(paymentAmountInput) : 'Use suggested amount'}</strong><small>Enter an amount, then click Cash, Bank, Card, Credit, or another method below. Leave it empty to use the remaining balance.</small></div>
+                <div><strong>{paymentAmountInput ? money(paymentAmountInput) : `${money(paymentRoom)} left to allocate`}</strong><small>Leave the amount empty to use the suggested amount for that method.</small></div>
               </div>
 
               <div className="payment-method-large-grid purchase-method-grid">
@@ -6028,9 +6053,9 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
                     {paymentLines.map((line) => (
                       <tr key={line.id}>
                         <td>{line.paymentMethodName}{line.chequeNumber && <small className="payment-line-detail">Cheque {line.chequeNumber} · {line.chequeDate}</small>}</td>
-                        <td><input type="number" step="0.01" value={line.amount} onFocus={selectAllText} onChange={(e) => setPaymentLines((rows) => rows.map((row) => row.id === line.id ? { ...row, amount: Number(e.target.value) } : row))} /></td>
+                        <td><input type="number" step="0.01" value={line.amount} onFocus={selectAllText} onChange={(e) => changePurchasePayment(line.id, e.target.value)} /></td>
                         <td>{line.isPaidMethod === false ? 'Outstanding only' : line.affectsCashflow === false ? 'Paid · no cashflow' : 'Cashflow out'}</td>
-                        <td><button type="button" className="link-button" onClick={() => setPaymentLines((rows) => rows.filter((row) => row.id !== line.id))}>Remove</button></td>
+                        <td><button type="button" className="link-button" onClick={() => { setPaymentLines((rows) => rows.filter((row) => row.id !== line.id)); setError(''); }}>Remove</button></td>
                       </tr>
                     ))}
                     {paymentLines.length === 0 && <tr><td colSpan="4" className="empty-cell">Enter an amount above, then select a payment method.</td></tr>}
@@ -6039,7 +6064,7 @@ function PurchaseDocumentForm({ documentType: requestedDocumentType, document = 
               </div>
 
               <div className="payment-popup-footer payment-screen-footer">
-                <button type="button" className="secondary-button" onClick={() => setPaymentLines([])}>Clear payments</button>
+                <button type="button" className="secondary-button" onClick={() => { setPaymentLines([]); setError(''); }}>Clear payments</button>
                 <button type="button" className="primary-button" onClick={() => setShowPaymentPanel(false)}>Done</button>
               </div>
             </div>
@@ -6606,22 +6631,22 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
   const isReservation = documentType === 'reservation';
   const isEditing = Boolean(document?.id);
   const rawSavedDraft = tabId ? safeReadJson(documentDraftKey(tabId), null) : null;
-  const savedDraft = rawSavedDraft && (!isEditing || rawSavedDraft.editDocumentId === document?.id) ? rawSavedDraft : null;
-  const isDraftForQuote = savedDraft?.documentType === documentType;
+  const savedDraft = rawSavedDraft?.documentType === documentType && (!isEditing || rawSavedDraft.editDocumentId === document.id) ? rawSavedDraft : null;
+  const [itemsReady, setItemsReady] = useState(!isEditing || Array.isArray(savedDraft?.lines));
 
-  const [documentNo, setDocumentNo] = useState((isDraftForQuote ? savedDraft?.documentNo : '') || document?.document_no || '');
-  const [externalNo, setExternalNo] = useState((isDraftForQuote ? savedDraft?.externalNo : '') || document?.external_document_no || '');
-  const [documentDate, setDocumentDate] = useState((isDraftForQuote ? savedDraft?.documentDate : '') || businessDateInput(document?.document_date || document?.created_at || '') || todayInputDate());
-  const [customerId, setCustomerId] = useState((isDraftForQuote ? savedDraft?.customerId : '') || document?.customer_id || '');
-  const [customerSearch, setCustomerSearch] = useState((isDraftForQuote ? savedDraft?.customerSearch : '') || document?.party_name || '');
+  const [documentNo, setDocumentNo] = useState(savedDraft?.documentNo ?? document?.document_no ?? '');
+  const [externalNo, setExternalNo] = useState(savedDraft?.externalNo ?? document?.external_document_no ?? '');
+  const [documentDate, setDocumentDate] = useState(savedDraft?.documentDate ?? (businessDateInput(document?.document_date || document?.created_at || '') || todayInputDate()));
+  const [customerId, setCustomerId] = useState(savedDraft?.customerId ?? document?.customer_id ?? '');
+  const [customerSearch, setCustomerSearch] = useState(savedDraft?.customerSearch ?? document?.party_name ?? '');
   const [customerMenuOpen, setCustomerMenuOpen] = useState(false);
   const [showQuickCustomer, setShowQuickCustomer] = useState(false);
   const [customers, setCustomers] = useState([]);
-  const [notes, setNotes] = useState((isDraftForQuote ? savedDraft?.notes : '') || document?.notes || '');
+  const [notes, setNotes] = useState(savedDraft?.notes ?? document?.notes ?? '');
   const [paymentMethods, setPaymentMethods] = useState([]);
-  const [advanceAmount, setAdvanceAmount] = useState((isDraftForQuote ? savedDraft?.advanceAmount : '') || '');
-  const [advancePaymentMethodId, setAdvancePaymentMethodId] = useState((isDraftForQuote ? savedDraft?.advancePaymentMethodId : '') || '');
-  const [advanceCheque, setAdvanceCheque] = useState((isDraftForQuote ? savedDraft?.advanceCheque : null) || { cheque_number: '', cheque_date: todayInputDate(), cheque_bank_name: '' });
+  const [advanceAmount, setAdvanceAmount] = useState(savedDraft?.advanceAmount ?? '');
+  const [advancePaymentMethodId, setAdvancePaymentMethodId] = useState(savedDraft?.advancePaymentMethodId ?? '');
+  const [advanceCheque, setAdvanceCheque] = useState(savedDraft?.advanceCheque ?? { cheque_number: '', cheque_date: todayInputDate(), cheque_bank_name: '' });
 
   const [productSearch, setProductSearch] = useState('');
   const [categories, setCategories] = useState([]);
@@ -6633,7 +6658,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
   });
   const [selectedLineProduct, setSelectedLineProduct] = useState(null);
   const [lineDraft, setLineDraft] = useState({ qty: 1, unit_price: 0, unit_cost: 0, discount_type: 'amount', discount_value: 0 });
-  const [lines, setLines] = useState(isDraftForQuote && Array.isArray(savedDraft?.lines) ? savedDraft.lines : [emptyQuotationLine()]);
+  const [lines, setLines] = useState(Array.isArray(savedDraft?.lines) ? savedDraft.lines : [emptyQuotationLine()]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -6642,12 +6667,12 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
     loadCustomersForQuotation();
     loadCategoriesForQuotation();
     if (isReservation) loadReservationPaymentMethods();
-    if (isEditing) loadExistingQuotationItems();
+    if (!itemsReady) loadExistingQuotationItems();
     if (documentNo) onNumberReady?.(documentNo);
   }, []);
 
   useEffect(() => {
-    if (!tabId) return;
+    if (!tabId || !itemsReady) return;
     window.localStorage.setItem(documentDraftKey(tabId), JSON.stringify({
       documentType,
       editDocumentId: document?.id || '',
@@ -6662,7 +6687,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
       advancePaymentMethodId,
       advanceCheque
     }));
-  }, [tabId, document?.id, documentType, documentNo, externalNo, documentDate, customerId, customerSearch, notes, lines, advanceAmount, advancePaymentMethodId, advanceCheque]);
+  }, [tabId, itemsReady, document?.id, documentType, documentNo, externalNo, documentDate, customerId, customerSearch, notes, lines, advanceAmount, advancePaymentMethodId, advanceCheque]);
 
   const total = lines.reduce((sum, line) => sum + quotationLineTotal(line), 0);
 
@@ -6699,7 +6724,6 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
 
 
   async function loadExistingQuotationItems() {
-    if (!document?.id || (isDraftForQuote && savedDraft?.lines?.length)) return;
     const { data, error: itemError } = await supabase
       .from('document_items')
       .select('*')
@@ -6722,6 +6746,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
       line_total: numberValue(item.line_total)
     }));
     setLines(mapped.length ? mapped : [emptyQuotationLine()]);
+    setItemsReady(true);
   }
 
   const filteredCustomers = customers.filter((customer) => {
@@ -6795,6 +6820,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
 
   async function saveQuotation(event) {
     event.preventDefault();
+    if (!itemsReady) return;
     setBusy(true);
     setError('');
     setMessage('');
@@ -7008,7 +7034,7 @@ function QuotationDocumentForm({ document = null, documentType = 'quotation', ta
         </div>
         <div className="form-footer-actions">
           <button type="button" className="secondary-button" onClick={onClose}>Close</button>
-          <button className="primary-button" disabled={busy}>{busy ? 'Saving...' : isEditing ? `Save ${isReservation ? 'Reservation' : 'Quotation'} Changes` : `Save ${isReservation ? 'Reservation' : 'Quotation'}`}</button>
+          <button className="primary-button" disabled={busy || !itemsReady}>{busy ? 'Saving...' : isEditing ? `Save ${isReservation ? 'Reservation' : 'Quotation'} Changes` : `Save ${isReservation ? 'Reservation' : 'Quotation'}`}</button>
         </div>
       </form>
       {showQuickCustomer && <QuickCustomerModal initialName={customerSearch} onClose={() => setShowQuickCustomer(false)} onCreated={(customer) => { setCustomers((current) => [...current, customer].sort((a, b) => a.name.localeCompare(b.name))); selectCustomer(customer); setShowQuickCustomer(false); }} />}

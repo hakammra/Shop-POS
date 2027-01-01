@@ -42,6 +42,8 @@ test('party history reconciles actual invoice/payment writes without changing ba
     await db.exec(await read('supabase/sql/094_party_history_balances.sql'));
     const migration = await read('supabase/sql/095_party_opening_balance_history.sql');
     await db.exec(migration);
+    const openingFirstMigration = await read('supabase/sql/100_purchase_allocations_and_opening_history.sql');
+    await db.exec(openingFirstMigration);
     product = (await query('insert into products default values returning id'))[0].id;
     await query('insert into stock_balances(product_id) values($1)',[product]);
     cash = (await query("insert into payment_methods(name) values('Cash') returning id"))[0].id;
@@ -118,9 +120,9 @@ test('party history reconciles actual invoice/payment writes without changing ba
       assert.equal(data.total_count,9);
       assert.equal(data.reconciled,true);
       assert.equal(data.difference,0);
-      assert.equal(data.rows[0].balance_after,26250);
+      assert.equal(data.rows[1].balance_after,26250);
       assert.equal(data.rows.find((r)=>r.document_no==='2610000385').balance_after,13600);
-      const opening=data.rows.at(-1);
+      const opening=data.rows[0];
       assert.equal(opening.row_kind,'opening_balance');
       assert.equal(opening.balance_after,9050);
       assert.equal(opening.document_no,null);
@@ -141,11 +143,11 @@ test('party history reconciles actual invoice/payment writes without changing ba
       const data=await history(id);
       assert.equal(data.history_net,-200);
       assert.equal(data.reconciled,true);
-      assert.equal(data.rows.at(-1).date,null);
-      assert.equal(data.rows.at(-1).balance_after,-500);
-      assert.equal(data.rows[0].balance_after,-200);
+      assert.equal(data.rows[0].date,null);
+      assert.equal(data.rows[0].balance_after,-500);
+      assert.equal(data.rows[1].balance_after,-200);
     });
-    await t.test('an opening stays on the oldest page while all page balances include it', async () => {
+    await t.test('the opening appears first on the first page without duplicating it or changing running balances', async () => {
       const id=await customer('Paged opening');
       await delta(id,1000);
       await query("insert into party_opening_balances(profile_id,amount,source_note) values($1,1000,'Already-applied opening')",[id]);
@@ -154,9 +156,40 @@ test('party history reconciles actual invoice/payment writes without changing ba
       const last=await history(id,250,250);
       assert.equal(first.total_count,301);
       assert.equal(first.document_count,300);
+      assert.equal(first.rows[0].row_kind,'opening_balance');
       assert.equal(first.rows[0].balance_after,1000);
-      assert.equal(last.rows.at(-1).row_kind,'opening_balance');
+      assert.equal(first.rows[1].balance_after,1000);
+      assert.equal(last.rows.some((row) => row.row_kind === 'opening_balance'),false);
+      assert.equal(new Set([...first.rows,...last.rows].map((row) => row.id)).size,301);
+      assert.match(first.snapshot_key,/^opening-first-v100:/);
       assert.equal(first.snapshot_key,last.snapshot_key);
+    });
+
+    await t.test('purchase credit and paid entries share a ceiling based on the final document amount', async () => {
+      await db.exec(openingFirstMigration);
+      const [purchase] = await query("insert into documents(document_type,total_amount) values('purchase',1000) returning id");
+      const insertSplit = `insert into cashflow_entries(document_id,entry_type,payment_method_id,amount)
+        values ($1,'non_cash',$2,$4),($1,'cash_out',$3,$5)`;
+      await assert.rejects(query(insertSplit,[purchase.id,credit,bank,1000,1000]),/Payments and credit exceed the purchase total/);
+      assert.deepEqual(await query('select id from cashflow_entries where document_id=$1',[purchase.id]), []);
+      await query(insertSplit,[purchase.id,credit,bank,400,600]);
+      await assert.rejects(query("update cashflow_entries set amount=700 where document_id=$1 and entry_type='cash_out'",[purchase.id]),/Payments and credit exceed the purchase total/);
+      assert.deepEqual(await query('select sum(amount)::int as total from cashflow_entries where document_id=$1',[purchase.id]), [{total:1000}]);
+
+      await db.transaction(async (tx) => {
+        const { rows: [transit] } = await tx.query("insert into documents(document_type,total_amount) values('stock_in_transit',999.99) returning id");
+        await tx.query(insertSplit,[transit.id,credit,bank,400,600]);
+        await tx.query('update documents set total_amount=1000 where id=$1',[transit.id]);
+      });
+
+      // An already-recorded split can be restored, then have its timestamp repaired.
+      const [legacy] = await query("insert into documents(document_type,total_amount) values('purchase',1000) returning id");
+      await db.transaction(async (tx) => {
+        await tx.exec("set local shop_pos.restore_mode='on'");
+        await tx.query(insertSplit,[legacy.id,credit,bank,1000,1000]);
+      });
+      await query('update cashflow_entries set created_at=now() where document_id=$1',[legacy.id]);
+      assert.deepEqual(await query('select sum(amount)::int as total from cashflow_entries where document_id=$1',[legacy.id]), [{total:2000}]);
     });
     await t.test('returns kept as credit reduce debt while cash refunds have no extra balance effect', async () => {
       const id = await customer('Returns');
@@ -266,6 +299,7 @@ test('party history reconciles actual invoice/payment writes without changing ba
       const snapshots=await Promise.all(tables.map((name)=>query(`select * from ${name} order by id`)));
       const first=await history(pc);
       await db.exec(migration);
+      await db.exec(openingFirstMigration);
       assert.deepEqual(await history(pc),first);
       for(let i=0;i<tables.length;i++) assert.deepEqual(await query(`select * from ${tables[i]} order by id`),snapshots[i]);
     });
